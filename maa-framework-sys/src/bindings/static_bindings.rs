@@ -18,6 +18,11 @@ pub const MaaAdbInputMethod_EmulatorExtras: u32 = 8;
 pub const MaaAdbInputMethod_None: u32 = 0;
 pub const MaaAdbInputMethod_All: i32 = -1;
 pub const MaaAdbInputMethod_Default: i32 = -9;
+pub const MaaIOSScreencapMethod_None: u32 = 0;
+pub const MaaIOSScreencapMethod_Stream: u32 = 1;
+pub const MaaIOSScreencapMethod_ScreenshotService: u32 = 2;
+pub const MaaIOSScreencapMethod_All: i32 = -1;
+pub const MaaIOSScreencapMethod_Default: i32 = -1;
 pub const MaaWin32ScreencapMethod_None: u32 = 0;
 pub const MaaWin32ScreencapMethod_GDI: u32 = 1;
 pub const MaaWin32ScreencapMethod_FramePool: u32 = 2;
@@ -49,6 +54,7 @@ pub const MaaLinuxScreencapMethod_None: u32 = 0;
 pub const MaaLinuxScreencapMethod_Wlr: u32 = 1;
 pub const MaaLinuxScreencapMethod_ExtImage: u32 = 2;
 pub const MaaLinuxScreencapMethod_PipeWire: u32 = 4;
+pub const MaaLinuxScreencapMethod_Weston: u32 = 8;
 pub const MaaLinuxInputMethod_None: u32 = 0;
 pub const MaaLinuxInputMethod_Wlr: u32 = 1;
 pub const MaaLinuxInputMethod_UInput: u32 = 2;
@@ -151,6 +157,7 @@ pub const MaaStatusEnum_MaaStatus_Pending: MaaStatusEnum = 1000;
 pub const MaaStatusEnum_MaaStatus_Running: MaaStatusEnum = 2000;
 pub const MaaStatusEnum_MaaStatus_Succeeded: MaaStatusEnum = 3000;
 pub const MaaStatusEnum_MaaStatus_Failed: MaaStatusEnum = 4000;
+pub const MaaStatusEnum_MaaStatus_Cancelled: MaaStatusEnum = 6000;
 pub type MaaStatusEnum = ::std::os::raw::c_uint;
 pub type MaaLoggingLevel = i32;
 pub const MaaLoggingLevelEnum_MaaLoggingLevel_Off: MaaLoggingLevelEnum = 0;
@@ -181,6 +188,14 @@ pub const MaaGlobalOptionEnum_MaaGlobalOption_SaveOnError: MaaGlobalOptionEnum =
 pub const MaaGlobalOptionEnum_MaaGlobalOption_DrawQuality: MaaGlobalOptionEnum = 8;
 #[doc = " Recognition image cache limit\n\n value: size_t, eg: 4096; val_size: sizeof(size_t)\n default value is 4096"]
 pub const MaaGlobalOptionEnum_MaaGlobalOption_RecoImageCacheLimit: MaaGlobalOptionEnum = 9;
+#[doc = " Preserve recognition input PNGs. value: bool. Unset follows DebugMode."]
+pub const MaaGlobalOptionEnum_MaaGlobalOption_RecoImageRaw: MaaGlobalOptionEnum = 10;
+#[doc = " Generate recognition annotation images. value: bool. Unset follows SaveDraw/DebugMode and Debug-build defaults."]
+pub const MaaGlobalOptionEnum_MaaGlobalOption_RecoImageDraws: MaaGlobalOptionEnum = 11;
+#[doc = " Encoded recognition image byte limit per Tasker. value: size_t. Zero disables new image caching; default unlimited."]
+pub const MaaGlobalOptionEnum_MaaGlobalOption_RecoImageCacheBytes: MaaGlobalOptionEnum = 12;
+#[doc = " Include the effective pipeline in recognition/action notifications. value: bool; default false."]
+pub const MaaGlobalOptionEnum_MaaGlobalOption_CaptureConfig: MaaGlobalOptionEnum = 13;
 pub type MaaGlobalOptionEnum = ::std::os::raw::c_uint;
 pub type MaaResOption = MaaOption;
 pub type MaaInferenceDevice = i32;
@@ -210,6 +225,8 @@ pub const MaaResOptionEnum_MaaResOption_Invalid: MaaResOptionEnum = 0;
 pub const MaaResOptionEnum_MaaResOption_InferenceDevice: MaaResOptionEnum = 1;
 #[doc = " Use the specified inference execution provider\n Please set this option before loading the model.\n Once resource loading starts (any MaaResourcePost*), switching to or from NCNN fails until MaaResourceClear().\n\n value: MaaInferenceExecutionProvider, eg: 0; val_size: sizeof(MaaInferenceExecutionProvider)\n default value is MaaInferenceExecutionProvider_Auto"]
 pub const MaaResOptionEnum_MaaResOption_InferenceExecutionProvider: MaaResOptionEnum = 2;
+#[doc = " Configure the optional WeChatOCR engine (Windows x64 and Linux x64).\n value: UTF-8 JSON bytes; val_size excludes the optional terminating NUL.\n Empty JSON {} enables SDK/runtime discovery. sdk_path is optional; runtime_dir and\n ocr_path must be supplied together or both omitted. Explicit paths must be absolute.\n Configure a local Resource before any MaaResourcePost* call; remote resources do not support it.\n MaaResourceClear resets the configuration. Select engine=\"WeChatOCR\" in OCR nodes.\n Configuration options: https://github.com/MaaXYZ/WeChatOCR-SDK#readme"]
+pub const MaaResOptionEnum_MaaResOption_WeChatOCR: MaaResOptionEnum = 3;
 pub type MaaResOptionEnum = ::std::os::raw::c_uint;
 pub type MaaCtrlOption = MaaOption;
 pub const MaaCtrlOptionEnum_MaaCtrlOption_Invalid: MaaCtrlOptionEnum = 0;
@@ -232,10 +249,17 @@ pub type MaaCtrlOptionEnum = ::std::os::raw::c_uint;
 pub type MaaTaskerOption = MaaOption;
 pub const MaaTaskerOptionEnum_MaaTaskerOption_Invalid: MaaTaskerOptionEnum = 0;
 pub type MaaTaskerOptionEnum = ::std::os::raw::c_uint;
-#[doc = " @brief Adb screencap method flags\n\n Use bitwise OR to set the methods you need.\n MaaFramework will test all provided methods and use the fastest available one.\n\n Default: All methods except RawByNetcat, MinicapDirect, MinicapStream\n\n Note: MinicapDirect and MinicapStream use lossy JPEG encoding, which may\n significantly reduce template matching accuracy. Not recommended.\n\n | Method                | Speed      | Compatibility | Encoding | Notes                             |\n |-----------------------|------------|---------------|----------|-----------------------------------|\n | EncodeToFileAndPull   | Slow       | High          | Lossless |                                   |\n | Encode                | Slow       | High          | Lossless |                                   |\n | RawWithGzip           | Medium     | High          | Lossless |                                   |\n | RawByNetcat           | Fast       | Low           | Lossless |                                   |\n | MinicapDirect         | Fast       | Low           | Lossy    |                                   |\n | MinicapStream         | Very Fast  | Low           | Lossy    |                                   |\n | EmulatorExtras        | Very Fast  | Low           | Lossless | Emulators only: MuMu 12, LDPlayer 9 |"]
+#[doc = " @brief Adb screencap method flags\n\n Use bitwise OR to set the methods you need.\n MaaFramework will test all provided methods and use the fastest available one.\n\n Default: All methods except RawByNetcat, MinicapDirect, MinicapStream\n\n Note: MinicapDirect and MinicapStream use lossy JPEG encoding, which may\n significantly reduce template matching accuracy. Not recommended.\n\n | Method                | Speed      | Compatibility | Encoding | Notes                             |\n |-----------------------|------------|---------------|----------|-----------------------------------|\n | EncodeToFileAndPull   | Slow       | High          | Lossless |                                   |\n | Encode                | Slow       | High          | Lossless |                                   |\n | RawWithGzip           | Medium     | High          | Lossless |                                   |\n | RawByNetcat           | Fast       | Low           | Lossless |                                   |\n | MinicapDirect         | Fast       | Low           | Lossy    |                                   |\n | MinicapStream         | Very Fast  | Low           | Lossy    |                                   |\n | EmulatorExtras        | Very Fast  | Low           | Lossless | Emulators only: MuMu 12, LDPlayer 9, AVD, Androws, ModAVD |"]
 pub type MaaAdbScreencapMethod = u64;
-#[doc = " @brief Adb input method flags\n\n Use bitwise OR to set the methods you need.\n MaaFramework will select the first available method according to priority.\n\n Priority (high to low): EmulatorExtras > Maatouch > MinitouchAndAdbKey > AdbShell\n\n Default: All methods except EmulatorExtras\n\n | Method               | Speed | Compatibility | Notes                                 |\n |----------------------|-------|---------------|---------------------------------------|\n | AdbShell             | Slow  | High          |                                       |\n | MinitouchAndAdbKey   | Fast  | Medium        | Key press still uses AdbShell         |\n | Maatouch             | Fast  | Medium        |                                       |\n | EmulatorExtras       | Fast  | Low           | Emulators only: MuMu 12               |"]
+#[doc = " @brief Adb input method flags\n\n Use bitwise OR to set the methods you need.\n MaaFramework will select the first available method according to priority.\n\n Priority (high to low): EmulatorExtras > Maatouch > MinitouchAndAdbKey > AdbShell\n\n Default: All methods except EmulatorExtras\n\n | Method               | Speed | Compatibility | Notes                                 |\n |----------------------|-------|---------------|---------------------------------------|\n | AdbShell             | Slow  | High          |                                       |\n | MinitouchAndAdbKey   | Fast  | Medium        | Key press still uses AdbShell         |\n | Maatouch             | Fast  | Medium        |                                       |\n | EmulatorExtras       | Fast  | Low           | Emulators only: MuMu 12, Androws, ModAVD       |"]
 pub type MaaAdbInputMethod = u64;
+#[doc = " @brief iOS screencap method flags.\n\n Use bitwise OR to select the permitted backends. Video frames are preferred\n when Stream is enabled; ScreenshotService provides a lossless RPC fallback.\n Stream alone has no screenshot fallback. ScreenshotService alone starts no\n video session or background video decoder.\n\n Default: All methods. Reported availability describes supported backends,\n not a guarantee that every connected device/DDI exposes both services."]
+pub type MaaIOSScreencapMethod = u64;
+pub type MaaIOSConnectionMethod = i32;
+pub const MaaIOSConnectionMethodEnum_MaaIOSConnectionMethod_Auto: MaaIOSConnectionMethodEnum = 0;
+pub const MaaIOSConnectionMethodEnum_MaaIOSConnectionMethod_USB: MaaIOSConnectionMethodEnum = 1;
+pub const MaaIOSConnectionMethodEnum_MaaIOSConnectionMethod_WiFi: MaaIOSConnectionMethodEnum = 2;
+pub type MaaIOSConnectionMethodEnum = ::std::os::raw::c_uint;
 #[doc = " @brief Win32 screencap method flags\n\n Use bitwise OR to set the methods you need.\n MaaFramework will test all provided methods and use the fastest available one.\n\n No default value. Client should choose one as default.\n\n Predefined combinations:\n - Foreground: DXGI_DesktopDup_Window | ScreenDC\n - Background: FramePool | PrintWindow\n\n Different applications use different rendering methods, there is no universal solution.\n\n | Method                  | Speed     | Compatibility | Require Admin | Background Support | Notes                            |\n |-------------------------|-----------|---------------|---------------|--------------------|----------------------------------|\n | GDI                     | Fast      | Medium        | No            | No                 |                                  |\n | FramePool               | Very Fast | Medium        | No            | Yes                | Requires Windows 10 1903+        |\n | DXGI_DesktopDup         | Very Fast | Low           | No            | No                 | Desktop duplication (full screen)|\n | DXGI_DesktopDup_Window  | Very Fast | Low           | No            | No                 | Desktop duplication then crop    |\n | PrintWindow             | Medium    | Medium        | No            | Yes                |                                  |\n | ScreenDC                | Fast      | High          | No            | No                 |                                  |\n\n Note: FramePool and PrintWindow support pseudo-minimize — when the target window\n is minimized, they make it transparent and click-through, then restore it without\n activation, allowing screencap to continue without disturbing the user.\n Other screencap methods will fail when the target window is minimized."]
 pub type MaaWin32ScreencapMethod = u64;
 #[doc = " @brief Win32 input method\n\n No bitwise OR, select ONE method only.\n\n No default value. Client should choose one as default.\n\n Different applications process input differently, there is no universal solution.\n\n | Method                       | Compatibility | Require Admin | Seize Mouse | Background Support | Notes |\n |------------------------------|---------------|---------------|-------------|--------------------|-------------------------------------------------------------|\n | Seize                        | High          | No            | Yes         | No                 | | | SendMessage                  |\n Medium        | Maybe         | No          | Yes                |                                                             | |\n PostMessage                  | Medium        | Maybe         | No          | Yes                | | | LegacyEvent                  | Low\n | No            | Yes         | No                 |                                                             | | PostThreadMessage |\n Low           | Maybe         | No          | Yes                | Deprecated                                                  | |\n SendMessageWithCursorPos     | Medium        | Maybe         | Briefly     | Yes                | Moves cursor to target position, then\n restores              | | PostMessageWithCursorPos     | Medium        | Maybe         | Briefly     | Yes                | Moves cursor\n to target position, then restores              | | SendMessageWithWindowPos     | Medium        | Maybe         | No          | Yes |\n Moves window to align target with cursor, then restores     | | PostMessageWithWindowPos     | Medium        | Maybe         | No | Yes\n | Moves window to align target with cursor, then restores     | | Interception                 | Medium        | Yes           | No | No\n | Driver-level input injection via the Interception driver    | | AnchoredTouch                | Medium        | Maybe         | No\n | Yes                | Injects synthetic touch points, never moves the cursor       |\n\n Note:\n - Admin rights mainly depend on the target application's privilege level.\n   If the target runs as admin, MaaFramework should also run as admin for compatibility.\n - \"WithCursorPos\" methods briefly move the cursor to target position, send message,\n   then restore cursor position. This \"briefly\" seizes the mouse but won't block user operations.\n - \"WithWindowPos\" methods briefly move the window so the target aligns with the current cursor\n   position, send message, then restore the window position. The cursor is not moved.\n - \"AnchoredTouch\" injects synthetic touch points without moving the cursor or the target window.\n   The target receives WM_POINTER messages. Activation is suppressed during a touch sequence, but\n   the target application can still bring itself to the foreground. Its existing window styles\n   are preserved when the temporary activation styles are removed after the anchor is released.\n   A target already in the foreground is not given these temporary activation styles.\n   Each target point must be on an existing monitor; off-screen points are rejected.\n   When the target point is occluded, the window is temporarily raised and made nearly invisible.\n   While raised, it can take mouse clicks inside its rectangle from the windows underneath.\n   The window is restored after the touch sequence. If it cannot be raised and made hit-testable\n   at low opacity, the operation fails.\n   Raising requires WS_EX_LAYERED. Windows layered via UpdateLayeredWindow are not supported.\n   CS_OWNDC / CS_CLASSDC window classes produce a compatibility warning; the actual API results\n   determine whether raising can proceed. Layered style added by this method may remain until\n   inactive() or idle shutdown, and is retained if another module is using it.\n   A minimized target must be restored before input. Screencap methods with pseudo-minimize do\n   this before capture and can be used with AnchoredTouch.\n   Clicking and swiping only. Keyboard can be routed to another method, but scroll cannot:\n   it always goes through the mouse method and a synthetic touch device has no wheel."]
@@ -244,7 +268,7 @@ pub type MaaWin32InputMethod = u64;
 pub type MaaMacOSScreencapMethod = u64;
 #[doc = " @brief macOS input method\n\n Select ONE method only.\n\n | Method          | Description                                    |\n |-----------------|------------------------------------------------|\n | GlobalEvent     | Injects into the global HID event stream via CGEventPost(kCGHIDEventTap), dispatched by the OS to the front window |\n | PostToPid       | Directly send to target process using CGEventPostToPid |"]
 pub type MaaMacOSInputMethod = u64;
-#[doc = " @brief Linux Screencap method\n\n Select ONE method only.\n\n | Method          | Description                                                              |\n |-----------------|--------------------------------------------------------------------------|\n | Wlr             | Screencap using `wlr-screencopy-unstable-v1` protocol                    |\n | PipeWire        | Screencap using PipeWire (portal fd or session-daemon node)              |"]
+#[doc = " @brief Linux Screencap method\n\n Select ONE method only.\n\n | Method          | Description                                                              |\n |-----------------|--------------------------------------------------------------------------|\n | Wlr             | Screencap using `wlr-screencopy-unstable-v1` protocol (deprecated upstream, prefer ExtImage) |\n | ExtImage        | Screencap using `ext-image-copy-capture-v1` protocol                    |\n | PipeWire        | Screencap using PipeWire (portal fd or session-daemon node)              |\n | Weston          | Output capture using the privileged `weston_capture_v1` protocol        |"]
 pub type MaaLinuxScreencapMethod = u64;
 #[doc = " @brief Linux Input method\n\n Select ONE method only.\n\n | Method          | Description                                                                               |\n |-----------------|-------------------------------------------------------------------------------------------|\n | Wlr             | Input using `virtual-keyboard-unstable-v1` and `wlr-virtual-pointer-unstable-v1` protocol |\n | UInput          | Input using `/dev/uinput`                                                                 |\n | Libei           | Input using libei (EIS socket, e.g. the one provided by gamescope)                        |"]
 pub type MaaLinuxInputMethod = u64;
@@ -289,6 +313,7 @@ pub type MaaEventCallback = ::std::option::Option<
         trans_arg: *mut ::std::os::raw::c_void,
     ),
 >;
+#[doc = " out_box is the final (single) result; out_detail carries arbitrary callback data.\n To return multiple results, write a JSON object into out_detail with the reserved keys\n \"$all\" / \"$filtered\", each an array of {\"box\": [x, y, w, h], \"detail\": any}; the framework\n keeps the callback's own order and selects the final box with the node's \"index\"."]
 pub type MaaCustomRecognitionCallback = ::std::option::Option<
     unsafe extern "C" fn(
         context: *mut MaaContext,
@@ -413,6 +438,7 @@ unsafe extern "C" {
     pub fn MaaTaskerGetController(tasker: *const MaaTasker) -> *mut MaaController;
 }
 unsafe extern "C" {
+    #[doc = " Clear historical details and latest-node references. Pending and running tasks\n retain their IDs, entry and status, but their node ID lists are reset.\n Previously cached node, recognition, action and wait-freezes IDs are invalidated."]
     pub fn MaaTaskerClearCache(tasker: *mut MaaTasker) -> MaaBool;
 }
 unsafe extern "C" {
@@ -420,6 +446,14 @@ unsafe extern "C" {
         tasker: *mut MaaTasker,
         task_id: MaaTaskId,
         pipeline_override: *const ::std::os::raw::c_char,
+    ) -> MaaBool;
+}
+unsafe extern "C" {
+    #[doc = " Query current image retention: available, not_captured, disabled,\n budget_exceeded, or evicted. Unknown recognition IDs return false."]
+    pub fn MaaTaskerGetRecognitionImageStatus(
+        tasker: *const MaaTasker,
+        reco_id: MaaRecoId,
+        buffer: *mut MaaStringBuffer,
     ) -> MaaBool;
 }
 unsafe extern "C" {
@@ -617,6 +651,14 @@ unsafe extern "C" {
     ) -> MaaBool;
 }
 unsafe extern "C" {
+    #[doc = " Completed load snapshot as JSON; unavailable IDs return false. Cleared by MaaResourceClear."]
+    pub fn MaaResourceGetLoadDetail(
+        res: *const MaaResource,
+        res_id: MaaResId,
+        buffer: *mut MaaStringBuffer,
+    ) -> MaaBool;
+}
+unsafe extern "C" {
     pub fn MaaResourceGetHash(res: *const MaaResource, buffer: *mut MaaStringBuffer) -> MaaBool;
 }
 unsafe extern "C" {
@@ -664,6 +706,16 @@ unsafe extern "C" {
     ) -> *mut MaaController;
 }
 unsafe extern "C" {
+    #[doc = " Create an iOS controller using a running XDeviceBridge server.\n udid is required; transport and capture selections use their iOS enums.\n config_json: optional server_port (XDB_PORT or 17423), wifi_address, wifi_port (49152),\n shared_control (false), max_bitrate (omitted, bit/s), max_fps (0/unlimited), hardware_decode (false).\n Video options apply to Stream; max_fps limits receiver output, not device encoding.\n max_bitrate and max_fps require xdb Server 1.6.0 or later.\n xdb owns phone credentials and DDI setup.\n Stream obtains decoded BGRA; ScreenshotService obtains lossless PNG.\n Touch coordinates use the last delivered image geometry; contacts 0..4 are supported.\n Text accepts US-layout ASCII, tab and newline; unsupported text is rejected."]
+    pub fn MaaIOSControllerCreate(
+        udid: *const ::std::os::raw::c_char,
+        screencap_methods: MaaIOSScreencapMethod,
+        connection_method: MaaIOSConnectionMethod,
+        config_json: *const ::std::os::raw::c_char,
+    ) -> *mut MaaController;
+}
+unsafe extern "C" {
+    #[doc = " Pass a null hWnd to connect to the host and use the desktop or select a window later with BindTarget."]
     pub fn MaaWin32ControllerCreate(
         hWnd: *mut ::std::os::raw::c_void,
         screencap_method: MaaWin32ScreencapMethod,
@@ -686,9 +738,26 @@ unsafe extern "C" {
     ) -> *mut MaaController;
 }
 unsafe extern "C" {
+    #[doc = " Borrows the frozen callback table, its functions and controller_arg until the last control unit reference is released."]
     pub fn MaaCustomControllerCreate(
         controller: *mut MaaCustomControllerCallbacks,
         controller_arg: *mut ::std::os::raw::c_void,
+    ) -> *mut MaaController;
+}
+unsafe extern "C" {
+    #[doc = " Pass MAA_CUSTOM_CONTROLLER_ABI_VERSION and the byte size of the caller's table.\n Copies complete known slots during creation. Omitted trailing slots are NULL and unknown trailing slots are ignored.\n Keep the callback functions and controller_arg (passed as trans_arg) valid until the last control unit reference is released.\n Returns NULL for an unsupported ABI version, a NULL table, or a known prefix that is empty or ends within a slot."]
+    pub fn MaaCustomControllerCreateV2(
+        controller: *const MaaCustomControllerCallbacks,
+        controller_arg: *mut ::std::os::raw::c_void,
+        abi_version: u32,
+        struct_size: MaaSize,
+    ) -> *mut MaaController;
+}
+unsafe extern "C" {
+    #[doc = " Load an exact UTF-8 library path and call its native controller factory.\n config_json is a UTF-8 JSON object string. Pass NULL to use \"{}\".\n Returns a new controller to connect and destroy, or NULL on failure (see the log)."]
+    pub fn MaaCustomControllerCreateFromLibrary(
+        library_path: *const ::std::os::raw::c_char,
+        config_json: *const ::std::os::raw::c_char,
     ) -> *mut MaaController;
 }
 unsafe extern "C" {
@@ -732,7 +801,7 @@ unsafe extern "C" {
     ) -> *mut MaaController;
 }
 unsafe extern "C" {
-    #[doc = " @brief Create a Linux controller for native Linux applications.\n @param config_json JSON config for the control unit. Required fields:\n                    - screencap_method: screencap method to use, see MaaLinuxScreencapMethod.\n                    - input_method: input method to use, see MaaLinuxInputMethod.\n                    Wlroots Required fields:\n                    - wlr_socket_path: wayland socket path (e.g., \"/run/user/1000/wayland-0\").\n                    PipeWire monitor capture (via xdg-desktop-portal):\n                    - pw_socket_fd: The PipeWire socket FD (from the ScreenCast portal).\n                    - pw_node_id: The PipeWire Node ID.\n                    PipeWire session-daemon node capture (gamescope etc.):\n                    - pw_node_id: attach to a session-daemon node directly; discover the\n                      node with MaaToolkitGamescopeInstanceFindAll.\n                    UInput Optional fields:\n                    - uinput_path: The uinput device node path, default is \"/dev/uinput\".\n                    - uinput_screen_width / uinput_screen_height: screen size for the uinput\n                      absolute axis range. Optional.\n                    Libei (EIS) Required fields:\n                    - eis_socket_path: the EIS socket path, e.g. \"/run/user/1000/gamescope-0-ei\".\n                    Optional fields:\n                    - use_win32_vk_code: If true, key codes passed to click_key / key_down / key_up are\n                      interpreted as Win32 Virtual-Key codes (VK_*) and translated to Linux evdev codes\n                      internally. If false, key codes are passed through as raw evdev codes.\n @return The controller handle, or nullptr on failure.\n\n @note This controller is only available on Linux.\n @note UInput Requires write permission to /dev/uinput (typically via the \"input\" group).\n       It is recommended to configure a udev rule:\n       KERNEL==\"uinput\", MODE=\"0660\", GROUP=\"input\"."]
+    #[doc = " @brief Create a Linux controller for native Linux applications.\n @param config_json JSON config for the control unit. Required fields:\n                    - screencap_method: screencap method to use, see MaaLinuxScreencapMethod.\n                    - input_method: input method to use, see MaaLinuxInputMethod.\n                    Wlroots / ExtImage Required fields:\n                    - wlr_socket_path: wayland socket path (e.g., \"/run/user/1000/wayland-0\").\n                    Weston Required fields:\n                    - weston_socket_path: Wayland socket path. Discover online compositors\n                      with MaaToolkitDesktopWindowFindAll (on Linux the class_name is the\n                      full socket path). A relative name is resolved under XDG_RUNTIME_DIR.\n                    PipeWire monitor capture (via xdg-desktop-portal):\n                    - pw_socket_fd: The PipeWire socket FD (from the ScreenCast portal).\n                    - pw_node_id: The PipeWire Node ID.\n                    PipeWire session-daemon node capture (gamescope etc.):\n                    - pw_node_id: attach to a session-daemon node directly; discover the\n                      node with MaaToolkitGamescopeInstanceFindAll.\n                    UInput Optional fields:\n                    - uinput_path: The uinput device node path, default is \"/dev/uinput\".\n                    - uinput_screen_width / uinput_screen_height: screen size for the uinput\n                      absolute axis range. Optional.\n                    Libei (EIS) Required fields:\n                    - eis_socket_path: the EIS socket path, e.g. \"/run/user/1000/gamescope-0-ei\".\n                    Optional fields:\n                    - use_win32_vk_code: If true, key codes passed to click_key / key_down / key_up are\n                      interpreted as Win32 Virtual-Key codes (VK_*) and translated to Linux evdev codes\n                      internally. If false, key codes are passed through as raw evdev codes.\n @return The controller handle, or nullptr on failure.\n\n @note This controller is only available on Linux.\n @note UInput Requires write permission to /dev/uinput (typically via the \"input\" group).\n       It is recommended to configure a udev rule:\n       KERNEL==\"uinput\", MODE=\"0660\", GROUP=\"input\"."]
     pub fn MaaLinuxControllerCreate(
         config_json: *const ::std::os::raw::c_char,
     ) -> *mut MaaController;
@@ -774,6 +843,7 @@ unsafe extern "C" {
     pub fn MaaControllerPostConnection(ctrl: *mut MaaController) -> MaaCtrlId;
 }
 unsafe extern "C" {
+    #[doc = " @brief Post a tap at (x, y).\n\n @note x/y are in the coordinate space of the **scaled** screenshot returned by\n       MaaControllerCachedImage, not raw device pixels. The framework rescales them\n       back to the raw space before handing them to the control unit\n       (MaaControllerGetResolution reports that raw size; setting\n       MaaCtrlOption_ScreenshotUseRawSize makes the two spaces identical).\n @see MaaControllerPostScreencap, MaaControllerGetResolution, MaaCtrlOption_ScreenshotUseRawSize"]
     pub fn MaaControllerPostClick(ctrl: *mut MaaController, x: i32, y: i32) -> MaaCtrlId;
 }
 unsafe extern "C" {
@@ -1045,8 +1115,20 @@ unsafe extern "C" {
     ) -> MaaBool;
 }
 unsafe extern "C" {
-    #[doc = " load a plugin with full path or name only, name only will search in system directory and current directory\n or\n load plugins with recursive search in the directory"]
+    #[doc = " Load before creating Resource/Controller/Tasker instances.\n load a plugin with full path or name only, name only will search in system directory and current directory\n or\n load plugins with recursive search in the directory"]
     pub fn MaaGlobalLoadPlugin(library_path: *const ::std::os::raw::c_char) -> MaaBool;
+}
+unsafe extern "C" {
+    #[doc = " Loaded library paths, including libraries retained after plugin shutdown."]
+    pub fn MaaGlobalGetPluginList(buffer: *mut MaaStringListBuffer) -> MaaBool;
+}
+unsafe extern "C" {
+    #[doc = " Invoke optional flush hooks on a normal host thread, never from a callback/DllMain."]
+    pub fn MaaGlobalFlushPlugins() -> MaaBool;
+}
+unsafe extern "C" {
+    #[doc = " Destroy all framework objects first. Idempotent; retains DLLs and disables plugins."]
+    pub fn MaaGlobalShutdownPlugins() -> MaaBool;
 }
 unsafe extern "C" {
     pub fn MaaSetGlobalOption(
@@ -1224,7 +1306,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn MaaVersion() -> *const ::std::os::raw::c_char;
 }
-#[doc = " @brief The custom controller API.\n\n To create a custom controller, you need to implement this API.\n\n You do not have to implement all the functions in this API. Instead, just implement the\n functions you need. Do note that if an unimplemented function is called, the framework will\n likely crash."]
+#[doc = " @brief The custom controller API.\n\n The frozen MaaCustomControllerCreate layout has connected in the second slot and ends at get_info.\n Versioned tables preserve the order and signatures of this prefix and append optional callbacks at the end.\n Initialize unused slots to NULL."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct MaaCustomControllerCallbacks {
@@ -1516,6 +1598,16 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn MaaAgentServerDetach();
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct MaaToolkitIOSDevice {
+    _unused: [u8; 0],
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct MaaToolkitIOSDeviceList {
+    _unused: [u8; 0],
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
