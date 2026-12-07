@@ -22,6 +22,7 @@ shim ! (MaaTaskerGetResource (tasker : * const MaaTasker) -> * mut MaaResource) 
 shim ! (MaaTaskerGetController (tasker : * const MaaTasker) -> * mut MaaController) ;
 shim ! (MaaTaskerClearCache (tasker : * mut MaaTasker) -> MaaBool) ;
 shim ! (MaaTaskerOverridePipeline (tasker : * mut MaaTasker , task_id : MaaTaskId , pipeline_override : * const :: std :: os :: raw :: c_char) -> MaaBool) ;
+shim ! (MaaTaskerGetRecognitionImageStatus (tasker : * const MaaTasker , reco_id : MaaRecoId , buffer : * mut MaaStringBuffer) -> MaaBool) ;
 shim ! (MaaTaskerGetRecognitionDetail (tasker : * const MaaTasker , reco_id : MaaRecoId , node_name : * mut MaaStringBuffer , algorithm : * mut MaaStringBuffer , hit : * mut MaaBool , box_ : * mut MaaRect , detail_json : * mut MaaStringBuffer , raw : * mut MaaImageBuffer , draws : * mut MaaImageListBuffer) -> MaaBool) ;
 shim ! (MaaTaskerGetActionDetail (tasker : * const MaaTasker , action_id : MaaActId , node_name : * mut MaaStringBuffer , action : * mut MaaStringBuffer , box_ : * mut MaaRect , success : * mut MaaBool , detail_json : * mut MaaStringBuffer) -> MaaBool) ;
 shim ! (MaaTaskerGetWaitFreezesDetail (tasker : * const MaaTasker , wf_id : MaaWfId , node_name : * mut MaaStringBuffer , phase : * mut MaaStringBuffer , success : * mut MaaBool , elapsed_ms : * mut MaaSize , reco_id_list : * mut MaaRecoId , reco_id_list_size : * mut MaaSize , roi : * mut MaaRect) -> MaaBool) ;
@@ -52,6 +53,7 @@ shim ! (MaaResourceStatus (res : * const MaaResource , id : MaaResId) -> MaaStat
 shim ! (MaaResourceWait (res : * const MaaResource , id : MaaResId) -> MaaStatus) ;
 shim ! (MaaResourceLoaded (res : * const MaaResource) -> MaaBool) ;
 shim ! (MaaResourceSetOption (res : * mut MaaResource , key : MaaResOption , value : MaaOptionValue , val_size : MaaOptionValueSize) -> MaaBool) ;
+shim ! (MaaResourceGetLoadDetail (res : * const MaaResource , res_id : MaaResId , buffer : * mut MaaStringBuffer) -> MaaBool) ;
 shim ! (MaaResourceGetHash (res : * const MaaResource , buffer : * mut MaaStringBuffer) -> MaaBool) ;
 shim ! (MaaResourceGetNodeList (res : * const MaaResource , buffer : * mut MaaStringListBuffer) -> MaaBool) ;
 shim ! (MaaResourceGetCustomRecognitionList (res : * const MaaResource , buffer : * mut MaaStringListBuffer) -> MaaBool) ;
@@ -59,10 +61,13 @@ shim ! (MaaResourceGetCustomActionList (res : * const MaaResource , buffer : * m
 shim ! (MaaResourceGetDefaultRecognitionParam (res : * const MaaResource , reco_type : * const :: std :: os :: raw :: c_char , buffer : * mut MaaStringBuffer) -> MaaBool) ;
 shim ! (MaaResourceGetDefaultActionParam (res : * const MaaResource , action_type : * const :: std :: os :: raw :: c_char , buffer : * mut MaaStringBuffer) -> MaaBool) ;
 shim ! (MaaAdbControllerCreate (adb_path : * const :: std :: os :: raw :: c_char , address : * const :: std :: os :: raw :: c_char , screencap_methods : MaaAdbScreencapMethod , input_methods : MaaAdbInputMethod , config : * const :: std :: os :: raw :: c_char , agent_path : * const :: std :: os :: raw :: c_char) -> * mut MaaController) ;
+shim ! (MaaIOSControllerCreate (udid : * const :: std :: os :: raw :: c_char , screencap_methods : MaaIOSScreencapMethod , connection_method : MaaIOSConnectionMethod , config_json : * const :: std :: os :: raw :: c_char) -> * mut MaaController) ;
 shim ! (MaaWin32ControllerCreate (hWnd : * mut :: std :: os :: raw :: c_void , screencap_method : MaaWin32ScreencapMethod , mouse_method : MaaWin32InputMethod , keyboard_method : MaaWin32InputMethod) -> * mut MaaController) ;
 shim ! (MaaMacOSControllerCreate (window_id : u32 , screencap_method : MaaMacOSScreencapMethod , input_method : MaaMacOSInputMethod) -> * mut MaaController) ;
 shim ! (MaaAndroidNativeControllerCreate (config_json : * const :: std :: os :: raw :: c_char) -> * mut MaaController) ;
 shim ! (MaaCustomControllerCreate (controller : * mut MaaCustomControllerCallbacks , controller_arg : * mut :: std :: os :: raw :: c_void) -> * mut MaaController) ;
+shim ! (MaaCustomControllerCreateV2 (controller : * const MaaCustomControllerCallbacks , controller_arg : * mut :: std :: os :: raw :: c_void , abi_version : u32 , struct_size : MaaSize) -> * mut MaaController) ;
+shim ! (MaaCustomControllerCreateFromLibrary (library_path : * const :: std :: os :: raw :: c_char , config_json : * const :: std :: os :: raw :: c_char) -> * mut MaaController) ;
 shim ! (MaaDbgControllerCreate (read_path : * const :: std :: os :: raw :: c_char) -> * mut MaaController) ;
 shim ! (MaaReplayControllerCreate (recording_path : * const :: std :: os :: raw :: c_char) -> * mut MaaController) ;
 shim ! (MaaRecordControllerCreate (inner : * mut MaaController , recording_path : * const :: std :: os :: raw :: c_char) -> * mut MaaController) ;
@@ -123,6 +128,9 @@ shim ! (MaaContextGetHitCount (context : * mut MaaContext , node_name : * const 
 shim ! (MaaContextClearHitCount (context : * mut MaaContext , node_name : * const :: std :: os :: raw :: c_char) -> MaaBool) ;
 shim ! (MaaGlobalSetOption (key : MaaGlobalOption , value : MaaOptionValue , val_size : MaaOptionValueSize) -> MaaBool) ;
 shim ! (MaaGlobalLoadPlugin (library_path : * const :: std :: os :: raw :: c_char) -> MaaBool) ;
+shim ! (MaaGlobalGetPluginList (buffer : * mut MaaStringListBuffer) -> MaaBool) ;
+shim ! (MaaGlobalFlushPlugins () -> MaaBool) ;
+shim ! (MaaGlobalShutdownPlugins () -> MaaBool) ;
 shim ! (MaaSetGlobalOption (key : MaaGlobalOption , value : MaaOptionValue , val_size : MaaOptionValueSize) -> MaaBool) ;
 shim ! (MaaStringBufferCreate () -> * mut MaaStringBuffer) ;
 shim ! (MaaStringBufferDestroy (handle : * mut MaaStringBuffer) -> ()) ;
