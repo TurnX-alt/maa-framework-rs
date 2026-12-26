@@ -23,7 +23,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use maa_framework::context::Context;
 use maa_framework::controller::Controller;
 use maa_framework::custom::{CustomAction, CustomRecognition};
-use maa_framework::pipeline::{Action, Recognition, RecognitionRef};
+use maa_framework::pipeline::{
+    Action, PointMethod, Recognition, RecognitionRef, Win32TargetMethod,
+};
 use maa_framework::resource::Resource;
 use maa_framework::tasker::Tasker;
 use maa_framework::{self, MaaResult, sys};
@@ -145,8 +147,70 @@ fn run_context_pipeline_tests(context: &Context) -> MaaResult<()> {
         println!("FAILED: test_repeat_params: {:?}", e);
         e
     })?;
+    test_ocr_engine(context).map_err(|e| {
+        println!("FAILED: test_ocr_engine: {:?}", e);
+        e
+    })?;
 
     println!("  All Context-level pipeline tests PASSED");
+    Ok(())
+}
+
+fn test_ocr_engine(context: &Context) -> MaaResult<()> {
+    println!("  Testing OCR engine parsing and override...");
+    let new_ctx = context.clone_context()?;
+    let ocr = |ctx: &Context| match ctx
+        .get_node_object("OcrEngine")
+        .unwrap()
+        .unwrap()
+        .recognition
+    {
+        Recognition::OCR(ocr) => ocr,
+        other => panic!("Expected OCR, got {other:?}"),
+    };
+
+    new_ctx.override_pipeline(r#"{"OcrEngine": {"recognition": "OCR", "expected": "开始"}}"#)?;
+    assert_eq!(ocr(&new_ctx).engine, "Default");
+
+    new_ctx.override_pipeline(r#"{"OcrEngine": {"engine": "WeChatOCR"}}"#)?;
+    let param = ocr(&new_ctx);
+    assert_eq!(param.engine, "WeChatOCR");
+    assert_eq!(param.expected, vec!["开始"]);
+    let data: serde_json::Value =
+        serde_json::from_str(&new_ctx.get_node_data("OcrEngine")?.unwrap()).unwrap();
+    assert_eq!(data["recognition"]["param"]["engine"], "WeChatOCR");
+
+    new_ctx.override_pipeline(
+        r#"{"OcrEngine": {"recognition": {"type": "OCR", "param": {"engine": "Default", "only_rec": true}}}}"#,
+    )?;
+    assert_eq!(ocr(&new_ctx).engine, "Default");
+    assert!(
+        new_ctx
+            .override_pipeline(r#"{"OcrEngine": {"engine": "WeChatOCR"}}"#)
+            .is_err(),
+        "WeChatOCR MUST reject inherited only_rec"
+    );
+
+    for (name, param) in [
+        ("UnknownOcrEngine", r#"{"engine": "Unknown"}"#),
+        (
+            "WeChatOnlyRec",
+            r#"{"engine": "WeChatOCR", "only_rec": true}"#,
+        ),
+        (
+            "WeChatModel",
+            r#"{"engine": "WeChatOCR", "model": "custom_model"}"#,
+        ),
+    ] {
+        let pipeline =
+            format!(r#"{{"{name}": {{"recognition": {{"type": "OCR", "param": {param}}}}}}}"#);
+        assert!(
+            new_ctx.override_pipeline(&pipeline).is_err(),
+            "{name} MUST be rejected"
+        );
+    }
+
+    println!("    PASS: OCR engine parsing and override");
     Ok(())
 }
 
@@ -611,6 +675,7 @@ fn test_recognition_types(context: &Context) -> MaaResult<()> {
         "RecoOCR": {
             "recognition": "OCR",
             "expected": ["Hello", "World"],
+            "condition": "$0 != 0",
             "threshold": 0.5,
             "replace": [["0", "O"], ["1", "I"]],
             "only_rec": true,
@@ -624,6 +689,7 @@ fn test_recognition_types(context: &Context) -> MaaResult<()> {
     match obj.recognition {
         Recognition::OCR(ocr) => {
             assert_eq!(ocr.expected.len(), 2);
+            assert_eq!(ocr.condition, "$0 != 0");
             assert_eq!(ocr.only_rec, true);
             assert_eq!(ocr.model, "custom_model");
             assert_eq!(ocr.color_filter, "RecoColorMatch");
@@ -683,7 +749,8 @@ fn test_recognition_types(context: &Context) -> MaaResult<()> {
             "recognition": "Custom",
             "custom_recognition": "MyCustomReco",
             "custom_recognition_param": {"key": "value"},
-            "roi": [0, 0, 100, 100]
+            "roi": [0, 0, 100, 100],
+            "index": -1
         }
     }"#,
     )?;
@@ -698,9 +765,26 @@ fn test_recognition_types(context: &Context) -> MaaResult<()> {
                     .and_then(|v| v.as_str()),
                 Some("value")
             );
+            assert_eq!(c.index, -1);
         }
         _ => panic!("Expected Custom"),
     }
+
+    // Custom result order comes from the callback, so order_by is rejected
+    assert!(
+        new_ctx
+            .override_pipeline(
+                r#"{
+                "RecoCustomOrderBy": {
+                    "recognition": "Custom",
+                    "custom_recognition": "MyCustomReco",
+                    "order_by": "Horizontal"
+                }
+            }"#,
+            )
+            .is_err(),
+        "custom order_by should be rejected"
+    );
 
     println!("    PASS: recognition types parsing");
     Ok(())
@@ -719,7 +803,8 @@ fn test_action_types(context: &Context) -> MaaResult<()> {
             "action": "Click",
             "target": [100, 200, 50, 50],
             "target_offset": [10, 10, 0, 0],
-            "contact": 1
+            "contact": 1,
+            "target_method": "Center"
         }
     }"#,
     )?;
@@ -728,6 +813,7 @@ fn test_action_types(context: &Context) -> MaaResult<()> {
     match obj.action {
         Action::Click(c) => {
             assert_eq!(c.contact, 1);
+            assert_eq!(c.target_method, PointMethod::Center);
         }
         _ => panic!("Expected Click"),
     }
@@ -746,6 +832,7 @@ fn test_action_types(context: &Context) -> MaaResult<()> {
     match obj.action {
         Action::LongPress(lp) => {
             assert_eq!(lp.duration, 2000);
+            assert_eq!(lp.target_method, PointMethod::Gaussian);
         }
         _ => panic!("Expected LongPress"),
     }
@@ -757,6 +844,8 @@ fn test_action_types(context: &Context) -> MaaResult<()> {
             "action": "Swipe",
             "begin": [100, 100],
             "end": [300, 300],
+            "begin_method": "Uniform",
+            "end_method": "UniformInset",
             "duration": 500
         }
     }"#,
@@ -764,8 +853,24 @@ fn test_action_types(context: &Context) -> MaaResult<()> {
 
     let obj = new_ctx.get_node_object("ActSwipe")?.expect("node");
     match obj.action {
-        Action::Swipe(_) => {} // ok
+        Action::Swipe(swipe) => {
+            assert_eq!(swipe.begin_method, PointMethod::Uniform);
+            assert_eq!(swipe.end_method, PointMethod::UniformInset);
+        }
         _ => panic!("Expected Swipe"),
+    }
+
+    new_ctx.override_pipeline(
+        r#"{"ActBind":{"action":"BindTarget","win32":{"window_regex":"^Game$"}}}"#,
+    )?;
+    let obj = new_ctx.get_node_object("ActBind")?.expect("node");
+    match obj.action {
+        Action::BindTarget(bind) => {
+            assert_eq!(bind.win32.method, Win32TargetMethod::Window);
+            assert_eq!(bind.win32.window_regex, "^Game$");
+            assert_eq!(bind.bind_timeout, 20000);
+        }
+        _ => panic!("Expected BindTarget"),
     }
 
     // MultiSwipe - test with swipes array
@@ -1465,6 +1570,102 @@ fn test_input_auto_up_roundtrip() {
             let node = resource.get_node_object("AutoUpTest").unwrap().unwrap();
             assert_eq!(serde_json::to_value(node.action).unwrap(), serialized);
         }
+    }
+}
+
+#[test]
+fn test_default_params_override_roundtrip() {
+    use maa_framework::pipeline::{Click, OCR, Screencap};
+    use serde_json::json;
+
+    init_test_env().unwrap();
+    let resource = Resource::new().unwrap();
+
+    let ocr = OCR::default();
+    assert_eq!((ocr.threshold, ocr.order_by.as_str()), (0.3, "Horizontal"));
+    assert_eq!(Click::default().pressure, 1);
+    let screencap = Screencap::default();
+    assert_eq!((screencap.format.as_str(), screencap.quality), ("png", 100));
+
+    resource.override_pipeline(r#"{"Base": {}}"#).unwrap();
+    let mut node = resource.get_node_object("Base").unwrap().unwrap();
+    node.recognition = Recognition::OCR(ocr);
+    node.action = Action::Screencap(screencap);
+    node.pre_wait_freezes = None;
+    node.post_wait_freezes = None;
+    node.repeat_wait_freezes = None;
+    let serialized = serde_json::to_value(&node).unwrap();
+    assert!(serialized.get("pre_wait_freezes").is_none());
+
+    resource
+        .override_pipeline(&json!({ "Rebuilt": serialized }).to_string())
+        .unwrap();
+    let rebuilt = resource.get_node_object("Rebuilt").unwrap().unwrap();
+    assert!(matches!(rebuilt.recognition, Recognition::OCR(o) if o.order_by == "Horizontal"));
+}
+
+#[test]
+fn test_ocr_condition_roundtrip() {
+    use serde_json::json;
+
+    init_test_env().unwrap();
+    let resource = Resource::new().unwrap();
+    let condition = |resource: &Resource| match resource
+        .get_node_object("Node")
+        .unwrap()
+        .unwrap()
+        .recognition
+    {
+        Recognition::OCR(ocr) => ocr.condition,
+        other => panic!("Expected OCR, got {other:?}"),
+    };
+
+    for v2 in [false, true] {
+        let params = json!({"expected": r"(\d+)/(\d+)", "condition": "$2 > 50"});
+        let node = if v2 {
+            json!({"recognition": {"type": "OCR", "param": params}})
+        } else {
+            let mut node = params.clone();
+            node["recognition"] = json!("OCR");
+            node
+        };
+        resource
+            .override_pipeline(&json!({ "Node": node }).to_string())
+            .unwrap();
+        let dumped = resource.get_node_data("Node").unwrap().unwrap();
+        let restored = Resource::new().unwrap();
+        restored
+            .override_pipeline(&format!(r#"{{"Node": {dumped}}}"#))
+            .unwrap();
+        assert_eq!(restored.get_node_data("Node").unwrap().unwrap(), dumped);
+        assert_eq!(condition(&resource), "$2 > 50");
+
+        for (override_json, expected) in [
+            (r#"{"Node": {"threshold": 0.9}}"#, "$2 > 50"),
+            (r#"{"Node": {"condition": "$1 == $2"}}"#, "$1 == $2"),
+            (r#"{"Node": {"condition": ""}}"#, ""),
+        ] {
+            resource.override_pipeline(override_json).unwrap();
+            assert_eq!(condition(&resource), expected);
+        }
+    }
+
+    let default = resource
+        .get_default_recognition_param("OCR")
+        .unwrap()
+        .unwrap();
+    assert_eq!(default["condition"], "");
+    resource
+        .override_pipeline(r#"{"Node": {"recognition": "OCR", "condition": "$0 > 50"}}"#)
+        .unwrap();
+    let before = resource.get_node_data("Node").unwrap();
+    for invalid in ["> 50", "$1 = 50", "$1 + 2 > 50", "0 < $1 < 100", "$1 > nan"] {
+        let override_json = json!({"Node": {"condition": invalid}}).to_string();
+        assert!(
+            resource.override_pipeline(&override_json).is_err(),
+            "{invalid} MUST be rejected"
+        );
+        assert_eq!(resource.get_node_data("Node").unwrap(), before);
     }
 }
 

@@ -20,10 +20,44 @@ use std::sync::Arc;
 struct TaskerInner {
     handle: NonNull<sys::MaaTasker>,
     owns_handle: bool,
-    callbacks: Mutex<HashMap<sys::MaaSinkId, usize>>, // Store pointer address
-    event_sinks: Mutex<HashMap<sys::MaaSinkId, usize>>,
+    sinks: SinkSlots,
+    context_sinks: SinkSlots,
     resource: Mutex<Option<Resource>>,
     controller: Mutex<Option<crate::controller::Controller>>,
+}
+
+/// Boxed sink arguments keyed by sink ID, stored as pointer addresses.
+#[derive(Default)]
+struct SinkSlots {
+    callbacks: Mutex<HashMap<sys::MaaSinkId, usize>>,
+    event_sinks: Mutex<HashMap<sys::MaaSinkId, usize>>,
+}
+
+impl SinkSlots {
+    fn ids(&self) -> Vec<sys::MaaSinkId> {
+        let mut ids: Vec<_> = self.callbacks.lock().unwrap().keys().copied().collect();
+        ids.extend(self.event_sinks.lock().unwrap().keys().copied());
+        ids
+    }
+
+    /// The caller must have unregistered `id` from the native tasker.
+    unsafe fn release(&self, id: sys::MaaSinkId) {
+        let callback = self.callbacks.lock().unwrap().remove(&id);
+        if let Some(ptr) = callback {
+            unsafe { crate::callback::EventCallback::drop_callback(ptr as *mut c_void) };
+        }
+        let sink = self.event_sinks.lock().unwrap().remove(&id);
+        if let Some(ptr) = sink {
+            unsafe { crate::callback::EventCallback::drop_sink(ptr as *mut c_void) };
+        }
+    }
+
+    /// The caller must have unregistered every sink from the native tasker.
+    unsafe fn release_all(&self) {
+        for id in self.ids() {
+            unsafe { self.release(id) };
+        }
+    }
 }
 
 unsafe impl Send for TaskerInner {}
@@ -53,8 +87,8 @@ impl Tasker {
                 inner: Arc::new(TaskerInner {
                     handle: ptr,
                     owns_handle: true,
-                    callbacks: Mutex::new(HashMap::new()),
-                    event_sinks: Mutex::new(HashMap::new()),
+                    sinks: SinkSlots::default(),
+                    context_sinks: SinkSlots::default(),
                     resource: Mutex::new(None),
                     controller: Mutex::new(None),
                 }),
@@ -75,8 +109,8 @@ impl Tasker {
                 inner: Arc::new(TaskerInner {
                     handle,
                     owns_handle: owns,
-                    callbacks: Mutex::new(HashMap::new()),
-                    event_sinks: Mutex::new(HashMap::new()),
+                    sinks: SinkSlots::default(),
+                    context_sinks: SinkSlots::default(),
                     resource: Mutex::new(None),
                     controller: Mutex::new(None),
                 }),
@@ -96,19 +130,15 @@ impl Tasker {
 
     /// Bind a controller to this tasker.
     pub fn bind_controller(&self, ctrl: &crate::controller::Controller) -> MaaResult<()> {
-        // The native tasker stores a raw pointer. The retained clone must change
-        // together with that pointer: if two binds interleave, the native tasker
-        // could end up holding one controller while the slot retains (and later
-        // releases) the other.
-        let mut retained = self.inner.controller.lock().unwrap();
-        let ret = unsafe { sys::MaaTaskerBindController(self.inner.handle.as_ptr(), ctrl.raw()) };
-        common::check_bool(ret)?;
-        *retained = Some(ctrl.clone());
-        debug_assert_eq!(
-            unsafe { sys::MaaTaskerGetController(self.inner.handle.as_ptr()) },
-            ctrl.raw(),
-            "native tasker controller diverged from the retained controller"
-        );
+        let previous = {
+            let mut bound = self.inner.controller.lock().unwrap();
+            let ret =
+                unsafe { sys::MaaTaskerBindController(self.inner.handle.as_ptr(), ctrl.raw()) };
+            common::check_bool(ret)?;
+            bound.replace(ctrl.clone())
+        };
+        // Dropping user-owned callback state may re-enter the tasker.
+        drop(previous);
         Ok(())
     }
 
@@ -118,6 +148,25 @@ impl Tasker {
         reco_id: crate::common::MaaId,
     ) -> MaaResult<Option<crate::common::RecognitionDetail>> {
         Self::fetch_recognition_detail(self.inner.handle.as_ptr(), reco_id)
+    }
+
+    /// Get the current image retention status of a recognition.
+    ///
+    /// Returns `available`, `not_captured`, `disabled`, `budget_exceeded` or `evicted`,
+    /// or `None` when the recognition ID no longer exists.
+    pub fn get_recognition_image_status(
+        &self,
+        reco_id: crate::common::MaaId,
+    ) -> MaaResult<Option<String>> {
+        let buffer = crate::buffer::MaaStringBuffer::new()?;
+        let ret = unsafe {
+            sys::MaaTaskerGetRecognitionImageStatus(
+                self.inner.handle.as_ptr(),
+                reco_id,
+                buffer.raw(),
+            )
+        };
+        Ok((ret != 0).then(|| buffer.as_str().to_string()))
     }
 
     /// Get action details by ID.
@@ -543,6 +592,7 @@ impl Tasker {
         let id = unsafe { sys::MaaTaskerAddSink(self.inner.handle.as_ptr(), cb, arg) };
         if id > 0 {
             self.inner
+                .sinks
                 .callbacks
                 .lock()
                 .unwrap()
@@ -574,6 +624,7 @@ impl Tasker {
         let id = unsafe { sys::MaaTaskerAddSink(self.inner.handle.as_ptr(), cb, arg) };
         if id > 0 {
             self.inner
+                .sinks
                 .event_sinks
                 .lock()
                 .unwrap()
@@ -590,24 +641,17 @@ impl Tasker {
     /// # Arguments
     /// * `sink_id` - ID returned from `add_sink()`
     pub fn remove_sink(&self, sink_id: sys::MaaSinkId) {
-        unsafe { sys::MaaTaskerRemoveSink(self.inner.handle.as_ptr(), sink_id) };
-        if let Some(ptr) = self.inner.callbacks.lock().unwrap().remove(&sink_id) {
-            unsafe { crate::callback::EventCallback::drop_callback(ptr as *mut c_void) };
-        } else if let Some(ptr) = self.inner.event_sinks.lock().unwrap().remove(&sink_id) {
-            unsafe { crate::callback::EventCallback::drop_sink(ptr as *mut c_void) };
+        unsafe {
+            sys::MaaTaskerRemoveSink(self.inner.handle.as_ptr(), sink_id);
+            self.inner.sinks.release(sink_id);
         }
     }
 
     /// Clear all tasker sinks.
     pub fn clear_sinks(&self) {
-        unsafe { sys::MaaTaskerClearSinks(self.inner.handle.as_ptr()) };
-        let mut callbacks = self.inner.callbacks.lock().unwrap();
-        for (_, ptr) in callbacks.drain() {
-            unsafe { crate::callback::EventCallback::drop_callback(ptr as *mut c_void) };
-        }
-        let mut event_sinks = self.inner.event_sinks.lock().unwrap();
-        for (_, ptr) in event_sinks.drain() {
-            unsafe { crate::callback::EventCallback::drop_sink(ptr as *mut c_void) };
+        unsafe {
+            sys::MaaTaskerClearSinks(self.inner.handle.as_ptr());
+            self.inner.sinks.release_all();
         }
     }
 
@@ -654,6 +698,7 @@ impl Tasker {
         let id = unsafe { sys::MaaTaskerAddContextSink(self.inner.handle.as_ptr(), cb, arg) };
         if id > 0 {
             self.inner
+                .context_sinks
                 .callbacks
                 .lock()
                 .unwrap()
@@ -683,6 +728,7 @@ impl Tasker {
         let id = unsafe { sys::MaaTaskerAddContextSink(self.inner.handle.as_ptr(), cb, arg) };
         if id > 0 {
             self.inner
+                .context_sinks
                 .event_sinks
                 .lock()
                 .unwrap()
@@ -696,21 +742,24 @@ impl Tasker {
 
     /// Remove a context sink by ID.
     pub fn remove_context_sink(&self, sink_id: sys::MaaSinkId) {
-        unsafe { sys::MaaTaskerRemoveContextSink(self.inner.handle.as_ptr(), sink_id) };
-        if let Some(ptr) = self.inner.callbacks.lock().unwrap().remove(&sink_id) {
-            unsafe { crate::callback::EventCallback::drop_callback(ptr as *mut c_void) };
-        } else if let Some(ptr) = self.inner.event_sinks.lock().unwrap().remove(&sink_id) {
-            unsafe { crate::callback::EventCallback::drop_sink(ptr as *mut c_void) };
+        unsafe {
+            sys::MaaTaskerRemoveContextSink(self.inner.handle.as_ptr(), sink_id);
+            self.inner.context_sinks.release(sink_id);
         }
     }
 
     /// Clear all context sinks.
     pub fn clear_context_sinks(&self) {
-        unsafe { sys::MaaTaskerClearContextSinks(self.inner.handle.as_ptr()) };
-        // Note: callbacks registered via add_context_sink will be cleaned up
+        unsafe {
+            sys::MaaTaskerClearContextSinks(self.inner.handle.as_ptr());
+            self.inner.context_sinks.release_all();
+        }
     }
 
-    /// Clear all cached data.
+    /// Clear historical details and latest-node references.
+    ///
+    /// Pending and running tasks keep their IDs, entry and status, but their node ID lists
+    /// are reset. Previously cached node, recognition, action and wait-freezes IDs become invalid.
     pub fn clear_cache(&self) -> MaaResult<()> {
         let ret = unsafe { sys::MaaTaskerClearCache(self.inner.handle.as_ptr()) };
         crate::common::check_bool(ret)
@@ -783,8 +832,10 @@ impl Tasker {
     /// }
     /// ```
     pub fn controller(&self) -> Option<crate::controller::ControllerRef<'_>> {
+        let bound = self.inner.controller.lock().unwrap();
         let ptr = unsafe { sys::MaaTaskerGetController(self.inner.handle.as_ptr()) };
-        crate::controller::ControllerRef::from_ptr(ptr)
+        let owner = bound.as_ref().filter(|ctrl| ctrl.raw() == ptr).cloned();
+        crate::controller::ControllerRef::from_ptr(ptr, owner)
     }
 
     /// Get the bound resource handle (raw pointer).
@@ -938,85 +989,77 @@ impl Tasker {
 
     /// Set whether to save debug drawings.
     pub fn set_save_draw(save: bool) -> MaaResult<()> {
-        let val = if save { 1 } else { 0 };
-        let ret = unsafe {
-            sys::MaaGlobalSetOption(
-                sys::MaaGlobalOptionEnum_MaaGlobalOption_SaveDraw as i32,
-                &val as *const _ as *mut _,
-                std::mem::size_of_val(&val) as u64,
-            )
-        };
-        common::check_bool(ret)
+        crate::set_save_draw(save)
     }
 
     /// Set the stdout logging level.
     pub fn set_stdout_level(level: sys::MaaLoggingLevel) -> MaaResult<()> {
-        let ret = unsafe {
-            sys::MaaGlobalSetOption(
-                sys::MaaGlobalOptionEnum_MaaGlobalOption_StdoutLevel as i32,
-                &level as *const _ as *mut _,
-                std::mem::size_of_val(&level) as u64,
-            )
-        };
-        common::check_bool(ret)
+        crate::set_stdout_level(level)
     }
 
     /// Enable or disable debug mode (raw image capture, etc).
     pub fn set_debug_mode(debug: bool) -> MaaResult<()> {
-        let val = if debug { 1 } else { 0 };
-        let ret = unsafe {
-            sys::MaaGlobalSetOption(
-                sys::MaaGlobalOptionEnum_MaaGlobalOption_DebugMode as i32,
-                &val as *const _ as *mut _,
-                std::mem::size_of_val(&val) as u64,
-            )
-        };
-        common::check_bool(ret)
+        crate::set_debug_mode(debug)
     }
 
     /// Set whether to save screenshots on error.
     pub fn set_save_on_error(save: bool) -> MaaResult<()> {
-        let val = if save { 1 } else { 0 };
-        let ret = unsafe {
-            sys::MaaGlobalSetOption(
-                sys::MaaGlobalOptionEnum_MaaGlobalOption_SaveOnError as i32,
-                &val as *const _ as *mut _,
-                std::mem::size_of_val(&val) as u64,
-            )
-        };
-        common::check_bool(ret)
+        crate::set_save_on_error(save)
     }
 
     /// Set the JPEG quality for debug drawings (0-100).
     pub fn set_draw_quality(quality: i32) -> MaaResult<()> {
-        let ret = unsafe {
-            sys::MaaGlobalSetOption(
-                sys::MaaGlobalOptionEnum_MaaGlobalOption_DrawQuality as i32,
-                &quality as *const _ as *mut _,
-                std::mem::size_of_val(&quality) as u64,
-            )
-        };
-        common::check_bool(ret)
+        crate::set_draw_quality(quality)
     }
 
     /// Set the limit for recognition image cache.
     pub fn set_reco_image_cache_limit(limit: usize) -> MaaResult<()> {
-        let ret = unsafe {
-            sys::MaaGlobalSetOption(
-                sys::MaaGlobalOptionEnum_MaaGlobalOption_RecoImageCacheLimit as i32,
-                &limit as *const _ as *mut _,
-                std::mem::size_of_val(&limit) as u64,
-            )
-        };
-        common::check_bool(ret)
+        crate::set_reco_image_cache_limit(limit as u64)
+    }
+
+    /// See [`crate::set_reco_image_raw`].
+    pub fn set_reco_image_raw(enable: bool) -> MaaResult<()> {
+        crate::set_reco_image_raw(enable)
+    }
+
+    /// See [`crate::set_reco_image_draws`].
+    pub fn set_reco_image_draws(enable: bool) -> MaaResult<()> {
+        crate::set_reco_image_draws(enable)
+    }
+
+    /// See [`crate::set_reco_image_cache_bytes`].
+    pub fn set_reco_image_cache_bytes(limit: usize) -> MaaResult<()> {
+        crate::set_reco_image_cache_bytes(limit)
+    }
+
+    /// See [`crate::set_capture_config`].
+    pub fn set_capture_config(enable: bool) -> MaaResult<()> {
+        crate::set_capture_config(enable)
     }
 
     /// Load a plugin from the specified path.
+    ///
+    /// Load plugins before creating any Resource, Controller or Tasker.
     pub fn load_plugin<P: AsRef<std::path::Path>>(path: P) -> MaaResult<()> {
         let path_str = path.as_ref().to_string_lossy();
         let c_path = std::ffi::CString::new(path_str.as_ref())?;
         let ret = unsafe { sys::MaaGlobalLoadPlugin(c_path.as_ptr()) };
         common::check_bool(ret)
+    }
+
+    /// See [`crate::get_plugin_list`].
+    pub fn get_plugin_list() -> MaaResult<Vec<String>> {
+        crate::get_plugin_list()
+    }
+
+    /// See [`crate::flush_plugins`].
+    pub fn flush_plugins() -> MaaResult<()> {
+        crate::flush_plugins()
+    }
+
+    /// See [`crate::shutdown_plugins`].
+    pub fn shutdown_plugins() -> MaaResult<()> {
+        crate::shutdown_plugins()
     }
 }
 
@@ -1025,27 +1068,17 @@ impl Drop for TaskerInner {
         unsafe {
             if self.owns_handle {
                 sys::MaaTaskerClearSinks(self.handle.as_ptr());
+                sys::MaaTaskerClearContextSinks(self.handle.as_ptr());
             } else {
-                let callbacks_keys: Vec<_> =
-                    self.callbacks.lock().unwrap().keys().copied().collect();
-                for id in callbacks_keys {
+                for id in self.sinks.ids() {
                     sys::MaaTaskerRemoveSink(self.handle.as_ptr(), id);
                 }
-                let event_sinks_keys: Vec<_> =
-                    self.event_sinks.lock().unwrap().keys().copied().collect();
-                for id in event_sinks_keys {
-                    sys::MaaTaskerRemoveSink(self.handle.as_ptr(), id);
+                for id in self.context_sinks.ids() {
+                    sys::MaaTaskerRemoveContextSink(self.handle.as_ptr(), id);
                 }
             }
-
-            let mut callbacks = self.callbacks.lock().unwrap();
-            for (_, ptr) in callbacks.drain() {
-                crate::callback::EventCallback::drop_callback(ptr as *mut c_void);
-            }
-            let mut event_sinks = self.event_sinks.lock().unwrap();
-            for (_, ptr) in event_sinks.drain() {
-                crate::callback::EventCallback::drop_sink(ptr as *mut c_void);
-            }
+            self.sinks.release_all();
+            self.context_sinks.release_all();
 
             if self.owns_handle {
                 sys::MaaTaskerDestroy(self.handle.as_ptr());

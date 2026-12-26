@@ -14,6 +14,7 @@
 
 // Custom Components
 #include <MaaFramework/Instance/MaaCustomController.h>
+#include <MaaPlugin/MaaCustomControllerPlugin.h>
 
 // Agent Client & Server
 #include <MaaAgentClient/MaaAgentClientAPI.h>
@@ -21,10 +22,14 @@
 
 // Toolkit
 #include <MaaToolkit/AdbDevice/MaaToolkitAdbDevice.h>
+#include <MaaToolkit/BrowserPage/MaaToolkitBrowserPage.h>
+#include <MaaToolkit/HarmonyOSDevice/MaaToolkitHarmonyOSDevice.h>
+#include <MaaToolkit/IOSDevice/MaaToolkitIOSDevice.h>
 #include <MaaToolkit/DesktopWindow/MaaToolkitDesktopWindow.h>
 #include <MaaToolkit/Config/MaaToolkitConfig.h>
 #include <MaaToolkit/MacOS/MaaToolkitMacOS.h>
 #include <MaaToolkit/Portal/MaaToolkitPortal.h>
+#include <MaaToolkit/Win32ChildSession/MaaToolkitWin32ChildSession.h>
 #include <MaaToolkit/Gamescope/MaaToolkitGamescope.h>
 
 #endif // MAA_FRAMEWORK_RS_WRAPPER_H

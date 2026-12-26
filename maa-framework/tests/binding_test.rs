@@ -21,7 +21,7 @@ use maa_framework::tasker::Tasker;
 use maa_framework::toolkit::Toolkit;
 use maa_framework::{self, sys};
 
-use common::{get_test_resources_dir, init_test_env};
+use common::{XdbFakeServer, get_test_resources_dir, init_test_env};
 
 // ============================================================================
 // Custom Recognition/Action for testing
@@ -197,6 +197,7 @@ impl CustomRecognition for MyRecognition {
 
         ANALYZED.store(true, Ordering::SeqCst);
 
+        // $all keeps the callback's order; the framework does not sort it
         Some((
             maa_framework::common::Rect {
                 x: 11,
@@ -204,7 +205,14 @@ impl CustomRecognition for MyRecognition {
                 width: 5,
                 height: 14,
             },
-            r#"{"message": "Hello World!"}"#.to_string(),
+            r#"{
+                "message": "Hello World!",
+                "$all": [
+                    {"box": [11, 4, 5, 14], "detail": {"message": "first"}},
+                    {"box": [21, 24, 25, 34], "detail": {"message": "second"}}
+                ]
+            }"#
+            .to_string(),
         ))
     }
 }
@@ -810,6 +818,71 @@ fn test_dbg_controller_creation() {
 }
 
 #[test]
+fn test_ios_management() {
+    println!("\n=== test_ios_management ===");
+
+    let _ = init_test_env();
+
+    let controller = Controller::new_ios(
+        "",
+        maa_framework::IosScreencapMethod::DEFAULT,
+        maa_framework::IosConnectionMethod::Auto,
+        &serde_json::json!({}),
+    );
+    assert!(
+        matches!(controller, Err(maa_framework::MaaError::InvalidArgument(_))),
+        "empty UDID should be rejected"
+    );
+
+    let server = XdbFakeServer::start();
+
+    let devices = Toolkit::find_ios_devices_with_options(
+        maa_framework::IosConnectionMethod::Auto,
+        &serde_json::json!({"timeout_ms": 0, "server_port": server.port}),
+        None,
+    )
+    .expect("iOS discovery should succeed");
+    let udids: Vec<_> = devices.iter().map(|device| device.udid.as_str()).collect();
+    assert_eq!(udids, ["mock-iphone"]);
+    assert_eq!(devices[0].state, "paired");
+    assert_eq!(devices[0].connections[0]["address"], "127.0.0.2");
+
+    let cancelled = AtomicBool::new(true);
+    let cancelled_devices = Toolkit::find_ios_devices_with_options(
+        maa_framework::IosConnectionMethod::Auto,
+        &serde_json::json!({"server_port": server.port}),
+        Some(&cancelled),
+    );
+    assert!(
+        matches!(
+            cancelled_devices,
+            Err(maa_framework::MaaError::IosDiscoveryFailed { .. })
+        ),
+        "cancelled iOS discovery should fail"
+    );
+
+    let controller = Controller::new_ios(
+        "mock-iphone",
+        maa_framework::IosScreencapMethod::DEFAULT,
+        maa_framework::IosConnectionMethod::Auto,
+        &serde_json::json!({"server_port": server.port, "wifi_address": "auto"}),
+    )
+    .expect("iOS controller should be created");
+    let connection = controller.post_connection().expect("post_connection");
+    assert!(
+        controller.wait(connection).succeeded(),
+        "iOS controller should connect"
+    );
+    let screencap = controller.post_screencap().expect("post_screencap");
+    assert!(
+        controller.wait(screencap).succeeded(),
+        "iOS screencap should succeed"
+    );
+
+    println!("  PASS: iOS management");
+}
+
+#[test]
 fn test_controller_connection() {
     println!("\n=== test_controller_connection ===");
 
@@ -914,6 +987,523 @@ fn test_controller_screenshot_target_expand() {
     controller.set_screenshot_target_expand(100, 100).unwrap();
     controller.set_screenshot_target_short_side(90).unwrap();
     assert_eq!(capture_size(), (160, 90));
+}
+
+#[test]
+fn test_resource_wechat_ocr_config() {
+    init_test_env().unwrap();
+    let resource = Resource::new().unwrap();
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    for config in [
+        serde_json::json!({"runtime_dir": cwd}),
+        serde_json::json!({"sdk_path": "relative.dll", "runtime_dir": "relative", "ocr_path": "relative.exe"}),
+        serde_json::json!({
+            "sdk_path": "/test/WeChatOCR.dll",
+            "runtime_dir": "/test/runtime",
+            "ocr_path": "/test/runtime/WeChatOCR.exe",
+        }),
+    ] {
+        assert!(
+            resource.configure_wechat_ocr(&config).is_err(),
+            "{config} MUST be rejected"
+        );
+    }
+}
+
+#[test]
+fn test_resource_load_detail() {
+    use maa_framework::notification::ResourceLoadingDetail;
+
+    init_test_env().unwrap();
+    let bundle = std::env::temp_dir().join(format!("maa_load_detail_{}", std::process::id()));
+    std::fs::create_dir_all(bundle.join("pipeline")).unwrap();
+    std::fs::write(
+        bundle.join("pipeline").join("nodes.json"),
+        r#"{"Entry": {}}"#,
+    )
+    .unwrap();
+
+    let resource = Resource::new().unwrap();
+    let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (sink_resource, sink_snapshots) = (resource.clone(), snapshots.clone());
+    resource
+        .add_sink(move |msg, details| {
+            if msg.ends_with(".Succeeded") || msg.ends_with(".Failed") {
+                let event: ResourceLoadingDetail = serde_json::from_str(details).unwrap();
+                let snapshot = sink_resource.get_load_detail(event.res_id).unwrap();
+                sink_snapshots.lock().unwrap().push((event, snapshot));
+            }
+        })
+        .unwrap();
+
+    let missing = resource
+        .post_pipeline(bundle.join("missing.json").to_str().unwrap())
+        .unwrap();
+    assert!(missing.wait().failed());
+    let first = resource.get_load_detail(missing.id).unwrap().unwrap();
+    assert_eq!(first.errors.as_ref().unwrap()[0].code, "path_not_found");
+
+    let success = resource.post_bundle(bundle.to_str().unwrap()).unwrap();
+    assert!(success.wait().succeeded());
+    let detail = resource.get_load_detail(success.id).unwrap().unwrap();
+    assert_eq!(detail.errors, Some(Vec::new()));
+    assert_eq!(detail.status, Some(maa_framework::MaaStatus::SUCCEEDED));
+    assert_eq!(resource.get_load_detail(missing.id).unwrap(), Some(first));
+
+    resource.clear_sinks();
+    let snapshots = snapshots.lock().unwrap();
+    assert_eq!(snapshots.len(), 2);
+    for (event, snapshot) in snapshots.iter() {
+        assert_eq!(Some(event), snapshot.as_ref());
+    }
+    assert!(resource.get_load_detail(0).unwrap().is_none());
+    resource.clear().unwrap();
+    assert!(resource.get_load_detail(missing.id).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(bundle);
+}
+
+struct PanicController;
+
+impl CustomControllerCallback for PanicController {
+    fn connect(&self) -> bool {
+        true
+    }
+
+    fn screencap(&self) -> Option<Vec<u8>> {
+        panic!("expected screencap panic");
+    }
+}
+
+#[test]
+fn test_custom_callback_lifetime_through_recording_and_rebinding() {
+    use std::sync::Arc;
+    struct Probe {
+        _lifetime: Arc<()>,
+    }
+    impl CustomControllerCallback for Probe {
+        fn connect(&self) -> bool {
+            true
+        }
+        fn request_uuid(&self) -> Option<String> {
+            Some("recorded".to_owned())
+        }
+    }
+    let lifetime = Arc::new(());
+    let inner = Controller::new_custom(Probe {
+        _lifetime: lifetime.clone(),
+    })
+    .unwrap();
+    let path = std::env::temp_dir().join(format!("maa-rs-record-{}.jsonl", std::process::id()));
+    let record = Controller::new_record(&inner, path.to_str().unwrap()).unwrap();
+    let tasker = Tasker::new().unwrap();
+    tasker.bind_controller(&record).unwrap();
+    let view = tasker.controller().unwrap();
+    assert!(record.wait(record.post_connection().unwrap()).succeeded());
+    drop(record);
+    drop(inner);
+    let replacement = Controller::new_custom(Probe {
+        _lifetime: Arc::new(()),
+    })
+    .unwrap();
+    tasker.bind_controller(&replacement).unwrap();
+    assert_eq!(Arc::strong_count(&lifetime), 2);
+    assert!(view.connected());
+    assert_eq!(view.uuid().unwrap(), "recorded");
+    drop(view);
+    assert_eq!(Arc::strong_count(&lifetime), 1);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn test_custom_controller_library_invalid_path() {
+    let config = serde_json::Map::new();
+    // Neither path can identify a native library.
+    assert!(matches!(
+        unsafe { Controller::new_custom_from_library("bad\0path", &config) },
+        Err(maa_framework::MaaError::NulError(_))
+    ));
+    assert!(unsafe { Controller::new_custom_from_library("", &config) }.is_err());
+}
+
+#[test]
+fn test_custom_controller_screencap_failure() {
+    init_test_env().unwrap();
+
+    let invalid = Controller::new_custom(MyController {
+        count: Arc::new(AtomicUsize::new(0)),
+        image: b"not an image".to_vec(),
+    })
+    .unwrap();
+    assert!(invalid.wait(invalid.post_connection().unwrap()).succeeded());
+    assert!(!invalid.wait(invalid.post_screencap().unwrap()).succeeded());
+
+    let panicking = Controller::new_custom(PanicController).unwrap();
+    assert!(
+        panicking
+            .wait(panicking.post_connection().unwrap())
+            .succeeded()
+    );
+    assert!(
+        !panicking
+            .wait(panicking.post_screencap().unwrap())
+            .succeeded()
+    );
+}
+
+#[derive(Default)]
+struct Signal(std::sync::Mutex<bool>, std::sync::Condvar);
+
+impl Signal {
+    fn set(&self) {
+        *self.0.lock().unwrap() = true;
+        self.1.notify_all();
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap() = false;
+    }
+
+    fn is_set(&self) -> bool {
+        *self.0.lock().unwrap()
+    }
+
+    fn wait(&self, timeout: std::time::Duration) -> bool {
+        let guard = self.0.lock().unwrap();
+        *self
+            .1
+            .wait_timeout_while(guard, timeout, |set| !*set)
+            .unwrap()
+            .0
+    }
+}
+
+#[derive(Default)]
+struct ClearCacheState {
+    entered: std::collections::HashMap<&'static str, Signal>,
+    release: std::collections::HashMap<&'static str, Signal>,
+    calls: std::sync::Mutex<Vec<String>>,
+    errors: std::sync::Mutex<Vec<String>>,
+    nested_task_ids: std::sync::Mutex<std::collections::HashMap<String, i64>>,
+}
+
+fn record_errors(state: &ClearCacheState, check: impl FnOnce() -> Result<(), String>) -> bool {
+    check()
+        .map_err(|error| state.errors.lock().unwrap().push(error))
+        .is_ok()
+}
+
+#[test]
+fn test_tasker_clear_cache() {
+    use maa_framework::common::{MaaStatus, Rect};
+    use maa_framework::custom::{FnAction, FnRecognition};
+    use std::time::Duration;
+
+    init_test_env().unwrap();
+    let mut state = ClearCacheState::default();
+    for name in ["Gate", "Pending"] {
+        state.entered.insert(name, Signal::default());
+        state.release.insert(name, Signal::default());
+    }
+    let state = Arc::new(state);
+    let context_tasker =
+        |context: &Context| unsafe { Tasker::from_raw(context.tasker_handle(), false) }.unwrap();
+
+    let bundle = std::env::temp_dir().join(format!("maa_clear_cache_{}", std::process::id()));
+    std::fs::create_dir_all(bundle.join("pipeline")).unwrap();
+    std::fs::write(bundle.join("pipeline").join("empty.json"), "{}").unwrap();
+    let resource = Resource::new().unwrap();
+    resource.use_cpu().unwrap();
+    assert!(
+        resource
+            .post_bundle(bundle.to_str().unwrap())
+            .unwrap()
+            .wait()
+            .succeeded()
+    );
+
+    let s = state.clone();
+    let gate = FnAction::new(move |_: &Context, args| {
+        s.entered[args.node_name].set();
+        s.release[args.node_name].wait(Duration::from_secs(10))
+    });
+    let s = state.clone();
+    let finish = FnAction::new(move |context: &Context, _| {
+        s.calls.lock().unwrap().push("action".to_string());
+        context
+            .get_task_job()
+            .get(false)
+            .unwrap()
+            .is_some_and(|detail| detail.status.running())
+    });
+    let s = state.clone();
+    let clear_subtask = FnAction::new(move |context: &Context, _| {
+        record_errors(&s, || {
+            let tasker = context_tasker(context);
+            tasker.clear_cache().map_err(|e| e.to_string())?;
+            let task_id = s.nested_task_ids.lock().unwrap()["NestedTask"];
+            let detail = tasker
+                .get_task_detail(task_id)
+                .unwrap()
+                .ok_or("no subtask")?;
+            (detail.status.running()
+                && detail.entry == "NestedTask"
+                && detail.node_id_list.is_empty())
+            .then_some(())
+            .ok_or_else(|| format!("subtask after clear: {detail:?}"))
+        })
+    });
+    let s = state.clone();
+    let clear = FnRecognition::new(move |context: &Context, args| {
+        let ok = record_errors(&s, || {
+            let tasker = context_tasker(context);
+            tasker.clear_cache().map_err(|e| e.to_string())?;
+            let detail = tasker
+                .get_task_detail(args.task_id)
+                .unwrap()
+                .ok_or("no task")?;
+            if !(detail.status.running()
+                && detail.entry == "Entry"
+                && detail.node_id_list.is_empty())
+            {
+                return Err(format!("task after clear: {detail:?}"));
+            }
+            let nested = context
+                .clone_context()
+                .unwrap()
+                .run_recognition("Nested", "{}", args.image)
+                .unwrap();
+            if !tasker
+                .get_recognition_detail(nested)
+                .unwrap()
+                .is_some_and(|d| d.hit)
+            {
+                return Err("nested recognition missed".to_string());
+            }
+            let subtask = context.run_task("NestedTask", "{}").unwrap();
+            if !tasker
+                .get_task_detail(subtask)
+                .unwrap()
+                .is_some_and(|d| d.status.succeeded())
+            {
+                return Err("nested task failed".to_string());
+            }
+            tasker.clear_cache().map_err(|e| e.to_string())?;
+            for (name, task_id) in s.nested_task_ids.lock().unwrap().iter() {
+                if tasker.get_task_detail(*task_id).unwrap().is_some() {
+                    return Err(format!("{name} detail leaked"));
+                }
+            }
+            Ok(())
+        });
+        if ok {
+            s.calls.lock().unwrap().push("clear".to_string());
+        }
+        None
+    });
+    let s = state.clone();
+    let hit = FnRecognition::new(move |_: &Context, args| {
+        s.calls.lock().unwrap().push(args.node_name.to_string());
+        Some((
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+            String::new(),
+        ))
+    });
+    resource
+        .register_custom_action("Gate", Box::new(gate))
+        .unwrap();
+    resource
+        .register_custom_action("Finish", Box::new(finish))
+        .unwrap();
+    resource
+        .register_custom_action("ClearSubtask", Box::new(clear_subtask))
+        .unwrap();
+    resource
+        .register_custom_recognition("Clear", Box::new(clear))
+        .unwrap();
+    resource
+        .register_custom_recognition("Hit", Box::new(hit))
+        .unwrap();
+
+    let mut image = maa_framework::buffer::MaaImageBuffer::new().unwrap();
+    image.set_raw_data(&[0; 32 * 32 * 3], 32, 32, 16).unwrap();
+    let controller = Controller::new_custom(MyController {
+        count: Arc::new(AtomicUsize::new(0)),
+        image: image.to_vec().unwrap(),
+    })
+    .unwrap();
+    assert!(
+        controller
+            .wait(controller.post_connection().unwrap())
+            .succeeded()
+    );
+    let tasker = Tasker::new().unwrap();
+    tasker.bind(&resource, &controller).unwrap();
+    let s = state.clone();
+    tasker
+        .add_context_sink(move |msg, details| {
+            if msg == "Node.PipelineNode.Starting" || msg == "Node.RecognitionNode.Succeeded" {
+                let details: serde_json::Value = serde_json::from_str(details).unwrap();
+                let name = details["name"].as_str().unwrap_or_default();
+                if name == "NestedTask" || name == "Nested" {
+                    let task_id = details["task_id"].as_i64().unwrap();
+                    s.nested_task_ids
+                        .lock()
+                        .unwrap()
+                        .insert(name.to_string(), task_id);
+                }
+            }
+        })
+        .unwrap();
+
+    let mut pipeline = serde_json::json!({
+        "Finished": {},
+        "Entry": {"next": ["Gate"]},
+        "Gate": {"action": "Custom", "custom_action": "Gate", "next": ["Clear", "Hit"]},
+        "Pending": {"action": "Custom", "custom_action": "Gate"},
+        "Clear": {"recognition": "Custom", "custom_recognition": "Clear"},
+        "Hit": {"recognition": "Custom", "custom_recognition": "Hit", "action": "Custom", "custom_action": "Finish"},
+        "Nested": {"recognition": "Custom", "custom_recognition": "Hit"},
+        "NestedTask": {"action": "Custom", "custom_action": "ClearSubtask"},
+    });
+    for node in pipeline.as_object_mut().unwrap().values_mut() {
+        let node = node.as_object_mut().unwrap();
+        for (key, value) in [
+            ("pre_delay", 0),
+            ("post_delay", 0),
+            ("rate_limit", 0),
+            ("timeout", 2000),
+        ] {
+            node.insert(key.to_string(), value.into());
+        }
+    }
+    let pipeline_json = pipeline.to_string();
+
+    let finished = tasker.post_task("Finished", &pipeline_json).unwrap();
+    assert!(finished.wait().succeeded());
+    let old_node_id = finished.get(false).unwrap().unwrap().node_id_list[0];
+    let old_reco_id = tasker
+        .get_node_detail(old_node_id)
+        .unwrap()
+        .unwrap()
+        .reco_id;
+    let running = tasker.post_task("Entry", &pipeline_json).unwrap();
+    assert!(state.entered["Gate"].wait(Duration::from_secs(5)));
+    let pending = tasker.post_task("Pending", &pipeline_json).unwrap();
+    assert!(running.running() && pending.pending());
+    assert!(!running.get(false).unwrap().unwrap().node_id_list.is_empty());
+
+    let mut waiters = Vec::new();
+    let mut start_waiter = |name: &'static str, job_id: i64| {
+        let started = Arc::new(Signal::default());
+        let done = Arc::new(Signal::default());
+        let (tasker, started_in, done_in) = (tasker.clone(), started.clone(), done.clone());
+        let handle = std::thread::spawn(move || {
+            started_in.set();
+            let status = unsafe { sys::MaaTaskerWait(tasker.raw(), job_id) };
+            done_in.set();
+            (name, status)
+        });
+        assert!(started.wait(Duration::from_secs(5)));
+        assert!(
+            !done.wait(Duration::from_millis(50)),
+            "{name}: wait returned before the job ran"
+        );
+        waiters.push((handle, done.clone()));
+        done
+    };
+    start_waiter("before_clear", running.id);
+
+    for _ in 0..2 {
+        tasker.clear_cache().unwrap();
+        assert!(running.running(), "clear_cache invalidated the running job");
+        assert!(pending.pending(), "clear_cache invalidated the queued job");
+        for (job, entry) in [(&running, "Entry"), (&pending, "Pending")] {
+            let detail = job.get(false).unwrap().unwrap();
+            assert_eq!(detail.entry, entry);
+            assert!(detail.node_id_list.is_empty());
+        }
+        assert!(finished.get(false).unwrap().is_none());
+        assert!(tasker.get_node_detail(old_node_id).unwrap().is_none());
+        assert!(
+            tasker
+                .get_recognition_detail(old_reco_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(tasker.get_latest_node("Finished").unwrap().is_none());
+    }
+
+    assert!(
+        running
+            .override_pipeline(r#"{"Hit": {"focus": "after-clear"}}"#)
+            .unwrap()
+    );
+    assert!(
+        pending
+            .override_pipeline(r#"{"Pending": {"focus": "after-clear"}}"#)
+            .unwrap()
+    );
+    start_waiter("after_clear", running.id);
+    let pending_done = start_waiter("pending", pending.id);
+    state.release["Gate"].set();
+    assert!(state.entered["Pending"].wait(Duration::from_secs(5)));
+    assert!(!pending_done.is_set());
+    state.release["Pending"].set();
+    for (handle, done) in waiters {
+        assert!(done.wait(Duration::from_secs(5)), "wait did not finish");
+        let (name, status) = handle.join().unwrap();
+        assert_eq!(MaaStatus(status), MaaStatus::SUCCEEDED, "{name}");
+    }
+    assert!(running.succeeded() && pending.succeeded());
+    assert!(
+        state.errors.lock().unwrap().is_empty(),
+        "{:?}",
+        state.errors.lock().unwrap()
+    );
+    assert_eq!(
+        *state.calls.lock().unwrap(),
+        ["Nested", "clear", "Hit", "action"]
+    );
+    assert!(running.get(false).unwrap().unwrap().status.succeeded());
+    assert!(pending.get(false).unwrap().unwrap().status.succeeded());
+
+    tasker.clear_cache().unwrap();
+    for job in [&running, &pending] {
+        assert!(job.get(false).unwrap().is_none());
+        assert_eq!(job.status(), MaaStatus::INVALID);
+    }
+
+    // post_stop cancels queued work without running its completion path.
+    state.entered["Gate"].clear();
+    state.release["Gate"].clear();
+    pipeline["Gate"]["next"] = serde_json::json!([]);
+    let pipeline_json = pipeline.to_string();
+    let stopped = tasker.post_task("Gate", &pipeline_json).unwrap();
+    assert!(state.entered["Gate"].wait(Duration::from_secs(5)));
+    let cancelled = tasker.post_task("Pending", &pipeline_json).unwrap();
+    let stop = tasker.post_stop().unwrap();
+    state.release["Gate"].set();
+    maa_framework::job::Job::for_tasker(&tasker, stop).wait();
+    for job in [&stopped, &cancelled] {
+        assert_eq!(job.wait(), MaaStatus::CANCELLED);
+        assert!(job.cancelled() && job.done());
+        assert!(!job.succeeded() && !job.failed());
+        assert_eq!(
+            job.get(false).unwrap().unwrap().status,
+            MaaStatus::CANCELLED
+        );
+    }
+    tasker.clear_cache().unwrap();
+    assert!(
+        cancelled.get(false).unwrap().is_none(),
+        "cancelled pending details must be reclaimable"
+    );
+    let _ = std::fs::remove_dir_all(bundle);
 }
 
 #[test]
@@ -1187,7 +1777,8 @@ fn test_tasker_api() {
             "custom_recognition": "MyRec",
             "action": "Custom",
             "custom_action": "MyAct",
-            "custom_action_param": "Test111222333"
+            "custom_action_param": "Test111222333",
+            "index": -1
         }
     }"#;
     // Post task
@@ -1244,6 +1835,41 @@ fn test_tasker_api() {
         RUNNED.load(Ordering::SeqCst),
         "MyAction.run should be called"
     );
+
+    // index picks from the custom recognition's own result order
+    let rec_reco_id = detail
+        .nodes
+        .iter()
+        .flatten()
+        .find(|node| node.node_name == "Rec")
+        .expect("Rec node should be executed")
+        .reco_id;
+    let multi_detail = tasker
+        .get_recognition_detail(rec_reco_id)
+        .expect("get_recognition_detail should not error")
+        .expect("get_recognition_detail should return value");
+    assert!(multi_detail.hit, "multi result recognition should hit");
+    assert_eq!(
+        multi_detail.detail["all"].as_array().map(Vec::len),
+        Some(2),
+        "all should have 2 results"
+    );
+    assert_eq!(
+        multi_detail.detail["filtered"].as_array().map(Vec::len),
+        Some(2),
+        "filtered should have 2 results"
+    );
+    assert_eq!(
+        multi_detail.detail["best"]["box"],
+        serde_json::json!([21, 24, 25, 34]),
+        "index -1 should select the last result"
+    );
+    assert_eq!(
+        multi_detail.detail["best"]["detail"],
+        serde_json::json!({"message": "second"}),
+        "per result detail should be kept"
+    );
+    println!("  multi results: {}", multi_detail.detail["filtered"]);
 
     // Test clear_cache
     tasker.clear_cache().expect("Failed to clear cache");
@@ -1309,6 +1935,36 @@ fn test_tasker_sink_operations() {
     tasker.clear_context_sinks();
 
     println!("  PASS: tasker sink operations");
+}
+
+#[test]
+fn test_tasker_context_sinks_survive_tasker_sink_removal() {
+    let tasker = Tasker::new().unwrap();
+    let probe = Arc::new(());
+    let sink = || {
+        let held = probe.clone();
+        move |_: &str, _: &str| {
+            let _ = Arc::strong_count(&held);
+        }
+    };
+
+    tasker.add_sink(sink()).unwrap();
+    tasker.add_context_sink(sink()).unwrap();
+    tasker.clear_sinks();
+    assert_eq!(Arc::strong_count(&probe), 2);
+    tasker.clear_context_sinks();
+    assert_eq!(Arc::strong_count(&probe), 1);
+
+    let id = tasker.add_context_sink(sink()).unwrap();
+    tasker.remove_sink(id);
+    assert_eq!(Arc::strong_count(&probe), 2);
+    tasker.remove_context_sink(id);
+    assert_eq!(Arc::strong_count(&probe), 1);
+
+    tasker.add_sink(sink()).unwrap();
+    tasker.add_context_sink(sink()).unwrap();
+    drop(tasker);
+    assert_eq!(Arc::strong_count(&probe), 1);
 }
 
 #[test]
@@ -1630,4 +2286,133 @@ fn test_buffer_api() {
     }
 
     println!("  PASS: buffer API");
+}
+
+#[test]
+fn test_raw_data_length_checked() {
+    let mut buf = maa_framework::buffer::MaaImageBuffer::new().unwrap();
+    assert!(buf.set_raw_data(&[0u8; 11], 2, 2, 16).is_err());
+    assert!(buf.set_raw_data(&[0u8; 12], 2, 2, 18).is_err());
+    assert!(buf.set_raw_data(&[0u8; 12], -2, 2, 16).is_err());
+    assert!(buf.set_raw_data(&[], 0, 0, 16).is_err());
+    buf.set_raw_data(&[0u8; 12], 2, 2, 16).unwrap();
+    buf.set_raw_data(&[0u8; 24], 2, 2, 18).unwrap();
+}
+
+#[test]
+fn test_list_buffers() {
+    use maa_framework::buffer::{MaaImageBuffer, MaaImageListBuffer, MaaStringListBuffer};
+
+    let mut strings = MaaStringListBuffer::new().unwrap();
+    strings.set(&["a", "b", "c"]).unwrap();
+    strings.remove(1).unwrap();
+    strings.append("d").unwrap();
+    assert_eq!(strings.to_vec(), ["a", "c", "d"]);
+    strings.clear().unwrap();
+    assert!(strings.is_empty());
+
+    let mut image = MaaImageBuffer::new().unwrap();
+    image.set(&[7u8; 12], 2, 2).unwrap();
+    let mut images = MaaImageListBuffer::new().unwrap();
+    images.set(&[&image, &image]).unwrap();
+    let first = images.at(0).unwrap();
+    assert_eq!(first.raw_data(), Some(&[7u8; 12][..]));
+    assert_eq!(images.to_vec().len(), 2);
+    drop(first);
+    images.remove(0).unwrap();
+    assert_eq!(images.len(), 1);
+    images.clear().unwrap();
+    assert!(images.is_empty());
+}
+
+#[test]
+fn browser_controller_modes() {
+    use maa_framework::{
+        BrowserConnection, BrowserInputMethod, controller::Controller, toolkit::Toolkit,
+    };
+    init_test_env().unwrap();
+    let mut launch = BrowserConnection::Launch {
+        url: "https://example.org".into(),
+        executable: None,
+        user_data_dir: None,
+        headless: true,
+        width: Some(1024),
+        height: Some(768),
+    };
+    assert!(Toolkit::find_browser_pages(&launch).is_err());
+    assert!(Controller::new_browser("tab", &launch, Default::default()).is_err());
+    assert!(
+        Controller::new_browser("", &BrowserConnection::default(), Default::default()).is_err()
+    );
+    let browser = Controller::new_browser("", &launch, BrowserInputMethod::Touch).unwrap();
+    assert!(!browser.connected());
+    if let BrowserConnection::Launch { height, .. } = &mut launch {
+        *height = None;
+    }
+    assert!(Controller::new_browser("", &launch, Default::default()).is_err());
+    assert!(Toolkit::find_harmonyos_devices(Some("/nonexistent/hdc")).is_err());
+}
+
+#[test]
+fn harmonyos_controller_builder() {
+    use maa_framework::controller::HarmonyOSControllerBuilder;
+    use maa_framework::{HarmonyOSInputMethod, HarmonyOSScreencapMethod};
+
+    init_test_env().unwrap();
+    let hdc = HarmonyOSControllerBuilder::new("hdc").build().unwrap();
+    assert!(!hdc.connected());
+    let info = hdc.info().unwrap();
+    assert_eq!(info["hdc_serial"], "");
+    assert_eq!(
+        info["screencap_methods"],
+        HarmonyOSScreencapMethod::DEFAULT.bits()
+    );
+    assert_eq!(info["input_methods"], HarmonyOSInputMethod::DEFAULT.bits());
+    assert_eq!(info["config"], serde_json::json!({}));
+    assert_eq!(info["agent_path"], "");
+
+    let hdc = HarmonyOSControllerBuilder::new("hdc")
+        .serial("test-device")
+        .screencap_methods(HarmonyOSScreencapMethod::SCREEN_CAP)
+        .input_methods(HarmonyOSInputMethod::NONE)
+        .build()
+        .unwrap();
+    let info = hdc.info().unwrap();
+    assert_eq!(info["hdc_serial"], "test-device");
+    assert_eq!(
+        info["screencap_methods"],
+        HarmonyOSScreencapMethod::SCREEN_CAP.bits()
+    );
+    assert_eq!(info["input_methods"], HarmonyOSInputMethod::NONE.bits());
+}
+
+#[test]
+fn framework_61_controllers() {
+    init_test_env().unwrap();
+    let hdc = Controller::new_harmonyos(
+        "hdc",
+        "",
+        Default::default(),
+        Default::default(),
+        r#"{"example":true}"#,
+        "example-agent",
+    )
+    .unwrap();
+    assert!(!hdc.connected());
+    let info = hdc.info().unwrap();
+    assert_eq!(info["config"], serde_json::json!({"example": true}));
+    assert_eq!(info["agent_path"], "example-agent");
+    assert!(matches!(
+        Controller::new_harmonyos("hdc", "", Default::default(), Default::default(), "[]", ""),
+        Err(maa_framework::MaaError::InvalidConfig(_))
+    ));
+    assert!(Controller::new_ipc("{}").is_err());
+    let error = Controller::new_ipc("test-token\0").unwrap_err();
+    assert!(matches!(error, maa_framework::MaaError::InvalidArgument(_)));
+    assert!(!format!("{error:?}").contains("test-token"));
+    let ipc =
+        Controller::new_ipc(r#"{"endpoint":"tcp://127.0.0.1:12345","token":"test"}"#).unwrap();
+    assert!(!ipc.connected());
+    #[cfg(not(windows))]
+    assert!(maa_framework::toolkit::Win32ChildSession::start().is_err());
 }

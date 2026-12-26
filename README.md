@@ -47,7 +47,7 @@ Rust bindings for <a href="https://github.com/MaaXYZ/MaaFramework">MaaFramework<
 
 ```toml
 [dependencies]
-maa-framework = "1"
+maa-framework = "2"
 ```
 
 ### 2. Download SDK
@@ -78,6 +78,20 @@ my-project/
 
 Or set `MAA_SDK_PATH` environment variable.
 
+For HarmonyOS, IPC, and Windows child-session support, use the
+[MaaFramework v6.1.0-beta.1 SDK](https://github.com/MaaXYZ/MaaFramework/releases/tag/v6.1.0-beta.1)
+or a compatible newer build with those backends enabled.
+
+For experimental background gesture input to native iOS apps on macOS without
+PlayCover, pass `sys::MaaMacOSInputMethod_Gesture.into()` to
+`Controller::new_macos`. Use the
+[MaaFramework v6.1.0-beta.2 SDK](https://github.com/MaaXYZ/MaaFramework/releases/tag/v6.1.0-beta.2)
+or newer. Grant Accessibility permission for Gesture input and separate Screen
+Recording permission for ScreenCaptureKit (macOS 14 or newer). Only contact 0
+is supported.
+
+MaaFramework v6.1.0-rc.1 adds `Toolkit::find_harmonyos_devices(None)` and browser support. For Attach and Endpoint, select a `target_id` from `Toolkit::find_browser_pages` and pass the same `BrowserConnection` to `Controller::new_browser`. Launch takes an empty target ID.
+
 ### 4. Build & Run
 
 ```bash
@@ -99,7 +113,7 @@ MaaFramework Rust Binding supports two linking modes: **Static** (default) and *
 - **Usage**:
   ```toml
   [dependencies]
-  maa-framework = "1"
+  maa-framework = "2"
   ```
 
 ### Dynamic Linking
@@ -110,7 +124,7 @@ MaaFramework Rust Binding supports two linking modes: **Static** (default) and *
 - **Usage**:
   ```toml
   [dependencies]
-  maa-framework = { version = "1", features = ["dynamic"] }
+  maa-framework = { version = "2", features = ["dynamic"] }
   ```
   And in your code:
   ```rust

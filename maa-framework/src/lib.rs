@@ -45,7 +45,7 @@
 //! |--------|-------------|
 //! | [`tasker`] | Task execution and pipeline management |
 //! | [`resource`] | Resource loading (images, models, pipelines) |
-//! | [`controller`] | Device control (ADB, Win32, macOS, Android Native, PlayCover, Linux) |
+//! | [`controller`] | Device control (ADB, Browser, HarmonyOS, iOS, Win32, macOS, Android Native, PlayCover, Linux, IPC) |
 //! | [`context`] | Task execution context for custom components |
 //! | [`toolkit`] | Device discovery utilities |
 //! | [`pipeline`] | Pipeline configuration types |
@@ -66,7 +66,7 @@
 //! - `adb` - ADB controller support (default)
 //! - `win32` - Win32 controller support (Windows only)
 //! - `custom` - Custom recognizer/action/controller support
-//! - `toolkit` - Device discovery utilities
+//! - `toolkit` - Device discovery utilities and Windows child sessions
 //! - `image` - Integration with the `image` crate
 
 #![allow(non_upper_case_globals)]
@@ -99,6 +99,9 @@ pub use common::LinuxControllerConfig;
 pub use common::LinuxInputMethod;
 pub use common::LinuxScreencapMethod;
 pub use common::MaaStatus;
+pub use common::{BrowserConnection, BrowserInputMethod};
+pub use common::{HarmonyOSInputMethod, HarmonyOSScreencapMethod};
+pub use common::{IosConnectionMethod, IosScreencapMethod};
 pub use error::{MaaError, MaaResult};
 
 pub use maa_framework_sys as sys;
@@ -131,7 +134,11 @@ pub fn maa_version() -> &'static str {
 ///
 /// Low-level function for setting global options. Consider using the
 /// convenience wrappers like [`configure_logging`], [`set_debug_mode`], etc.
-pub fn set_global_option(
+///
+/// # Safety
+///
+/// `value` must be null or valid for reads of `size` bytes.
+pub unsafe fn set_global_option(
     key: sys::MaaGlobalOption,
     value: *mut std::ffi::c_void,
     size: u64,
@@ -140,34 +147,42 @@ pub fn set_global_option(
     common::check_bool(ret)
 }
 
+fn set_option<T>(key: sys::MaaGlobalOptionEnum, mut value: T) -> MaaResult<()> {
+    unsafe {
+        set_global_option(
+            key as i32,
+            &mut value as *mut T as *mut _,
+            std::mem::size_of::<T>() as u64,
+        )
+    }
+}
+
 /// Configure the log output directory.
 ///
 /// # Arguments
 /// * `log_dir` - Path to the directory where logs should be stored
 pub fn configure_logging(log_dir: &str) -> MaaResult<()> {
     let c_dir = CString::new(log_dir)?;
-    set_global_option(
-        sys::MaaGlobalOptionEnum_MaaGlobalOption_LogDir as i32,
-        c_dir.as_ptr() as *mut _,
-        c_dir.as_bytes().len() as u64,
-    )
+    unsafe {
+        set_global_option(
+            sys::MaaGlobalOptionEnum_MaaGlobalOption_LogDir as i32,
+            c_dir.as_ptr() as *mut _,
+            c_dir.as_bytes().len() as u64,
+        )
+    }
 }
 
 /// Enable or disable debug mode.
 ///
 /// In debug mode:
-/// - Recognition details include raw images and draws
+/// - Recognition details include raw images and draws, unless overridden by
+///   [`set_reco_image_raw`] / [`set_reco_image_draws`]
 /// - All tasks are treated as focus tasks and produce callbacks
 ///
 /// # Arguments
 /// * `enable` - `true` to enable debug mode
 pub fn set_debug_mode(enable: bool) -> MaaResult<()> {
-    let mut val_bool = if enable { 1u8 } else { 0u8 };
-    set_global_option(
-        sys::MaaGlobalOptionEnum_MaaGlobalOption_DebugMode as i32,
-        &mut val_bool as *mut _ as *mut _,
-        std::mem::size_of::<u8>() as u64,
-    )
+    set_option(sys::MaaGlobalOptionEnum_MaaGlobalOption_DebugMode, enable)
 }
 
 /// Set the log level for stdout output.
@@ -175,59 +190,93 @@ pub fn set_debug_mode(enable: bool) -> MaaResult<()> {
 /// # Arguments
 /// * `level` - Logging level (use `sys::MaaLoggingLevel*` constants)
 pub fn set_stdout_level(level: sys::MaaLoggingLevel) -> MaaResult<()> {
-    let mut val = level;
-    set_global_option(
-        sys::MaaGlobalOptionEnum_MaaGlobalOption_StdoutLevel as i32,
-        &mut val as *mut _ as *mut _,
-        std::mem::size_of::<sys::MaaLoggingLevel>() as u64,
-    )
+    set_option(sys::MaaGlobalOptionEnum_MaaGlobalOption_StdoutLevel, level)
 }
 
 /// Enable/disable saving recognition visualizations to log directory.
 pub fn set_save_draw(enable: bool) -> MaaResult<()> {
-    let mut val: u8 = if enable { 1 } else { 0 };
-    set_global_option(
-        sys::MaaGlobalOptionEnum_MaaGlobalOption_SaveDraw as i32,
-        &mut val as *mut _ as *mut _,
-        std::mem::size_of::<u8>() as u64,
-    )
+    set_option(sys::MaaGlobalOptionEnum_MaaGlobalOption_SaveDraw, enable)
 }
 
 /// Enable/disable saving screenshots on error.
 pub fn set_save_on_error(enable: bool) -> MaaResult<()> {
-    let mut val: u8 = if enable { 1 } else { 0 };
-    set_global_option(
-        sys::MaaGlobalOptionEnum_MaaGlobalOption_SaveOnError as i32,
-        &mut val as *mut _ as *mut _,
-        std::mem::size_of::<u8>() as u64,
-    )
+    set_option(sys::MaaGlobalOptionEnum_MaaGlobalOption_SaveOnError, enable)
 }
 
 /// Set JPEG quality for saved draw images (0-100, default 85).
 pub fn set_draw_quality(quality: i32) -> MaaResult<()> {
-    let mut val = quality;
-    set_global_option(
-        sys::MaaGlobalOptionEnum_MaaGlobalOption_DrawQuality as i32,
-        &mut val as *mut _ as *mut _,
-        std::mem::size_of::<i32>() as u64,
+    set_option(
+        sys::MaaGlobalOptionEnum_MaaGlobalOption_DrawQuality,
+        quality,
     )
 }
 
 /// Set the recognition image cache limit (default 4096).
 pub fn set_reco_image_cache_limit(limit: u64) -> MaaResult<()> {
-    let mut val = limit;
-    set_global_option(
-        sys::MaaGlobalOptionEnum_MaaGlobalOption_RecoImageCacheLimit as i32,
-        &mut val as *mut _ as *mut _,
-        std::mem::size_of::<u64>() as u64,
+    set_option(
+        sys::MaaGlobalOptionEnum_MaaGlobalOption_RecoImageCacheLimit,
+        limit,
+    )
+}
+
+/// Preserve recognition input images. Unset follows debug mode.
+pub fn set_reco_image_raw(enable: bool) -> MaaResult<()> {
+    set_option(
+        sys::MaaGlobalOptionEnum_MaaGlobalOption_RecoImageRaw,
+        enable,
+    )
+}
+
+/// Generate recognition annotation images. Unset follows save draw and debug mode.
+pub fn set_reco_image_draws(enable: bool) -> MaaResult<()> {
+    set_option(
+        sys::MaaGlobalOptionEnum_MaaGlobalOption_RecoImageDraws,
+        enable,
+    )
+}
+
+/// Set the encoded recognition image byte limit per Tasker (default unlimited, 0 disables caching).
+pub fn set_reco_image_cache_bytes(limit: usize) -> MaaResult<()> {
+    set_option(
+        sys::MaaGlobalOptionEnum_MaaGlobalOption_RecoImageCacheBytes,
+        limit,
+    )
+}
+
+/// Include the effective pipeline in recognition and action notifications (default false).
+pub fn set_capture_config(enable: bool) -> MaaResult<()> {
+    set_option(
+        sys::MaaGlobalOptionEnum_MaaGlobalOption_CaptureConfig,
+        enable,
     )
 }
 
 /// Load a plugin from the specified path.
+///
+/// Load plugins before creating any Resource, Controller or Tasker.
 pub fn load_plugin(path: &str) -> MaaResult<()> {
     let c_path = CString::new(path)?;
     let ret = unsafe { sys::MaaGlobalLoadPlugin(c_path.as_ptr()) };
     common::check_bool(ret)
+}
+
+/// Get the loaded plugin library paths, including plugins that have been shut down.
+pub fn get_plugin_list() -> MaaResult<Vec<String>> {
+    let buffer = buffer::MaaStringListBuffer::new()?;
+    common::check_bool(unsafe { sys::MaaGlobalGetPluginList(buffer.as_ptr()) })?;
+    Ok(buffer.iter().map(str::to_string).collect())
+}
+
+/// Invoke plugin flush hooks. Call from a normal host thread, never from a callback.
+pub fn flush_plugins() -> MaaResult<()> {
+    common::check_bool(unsafe { sys::MaaGlobalFlushPlugins() })
+}
+
+/// Shut down all plugins; fails while any framework object is still alive.
+///
+/// Idempotent. Plugin libraries stay loaded but are disabled for the rest of the process.
+pub fn shutdown_plugins() -> MaaResult<()> {
+    common::check_bool(unsafe { sys::MaaGlobalShutdownPlugins() })
 }
 
 /// Loads the MaaFramework dynamic library.

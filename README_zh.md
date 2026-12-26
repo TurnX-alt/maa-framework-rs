@@ -47,7 +47,7 @@
 
 ```toml
 [dependencies]
-maa-framework = "1"
+maa-framework = "2"
 ```
 
 ### 2. 下载 SDK
@@ -78,6 +78,18 @@ my-project/
 
 或设置 `MAA_SDK_PATH` 环境变量。
 
+HarmonyOS、IPC 和 Windows 子会话需要使用
+[MaaFramework v6.1.0-beta.1 SDK](https://github.com/MaaXYZ/MaaFramework/releases/tag/v6.1.0-beta.1)
+或启用了相应后端的兼容新版。
+
+在 macOS 上，不通过 PlayCover 即可向原生运行的 iOS 应用发送实验性的后台手势。
+调用 `Controller::new_macos` 时将 `sys::MaaMacOSInputMethod_Gesture.into()` 作为输入方式，
+使用 [MaaFramework v6.1.0-beta.2 SDK](https://github.com/MaaXYZ/MaaFramework/releases/tag/v6.1.0-beta.2)
+或更新版本。手势输入需要辅助功能权限，仅支持触点 0。使用 ScreenCaptureKit 截图时，
+还需单独授予屏幕录制权限，并使用 macOS 14 或更新版本。
+
+MaaFramework v6.1.0-rc.1 支持用 `Toolkit::find_harmonyos_devices(None)` 枚举鸿蒙设备。浏览器 Attach 和 Endpoint 模式用 `Toolkit::find_browser_pages` 选取 `target_id`，再用同一份 `BrowserConnection` 调用 `Controller::new_browser`。Launch 模式传空目标 ID。
+
 ### 4. 构建运行
 
 ```bash
@@ -99,7 +111,7 @@ MaaFramework Rust Binding 支持两种链接模式：**静态链接** (默认) �
 - **用法**:
   ```toml
   [dependencies]
-  maa-framework = "1"
+  maa-framework = "2"
   ```
 
 ### 动态链接 (Dynamic)
@@ -110,7 +122,7 @@ MaaFramework Rust Binding 支持两种链接模式：**静态链接** (默认) �
 - **用法**:
   ```toml
   [dependencies]
-  maa-framework = { version = "1", features = ["dynamic"] }
+  maa-framework = { version = "2", features = ["dynamic"] }
   ```
   在代码中：
   ```rust

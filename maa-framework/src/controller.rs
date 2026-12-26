@@ -27,15 +27,8 @@ pub struct Controller {
 struct ControllerInner {
     handle: NonNull<sys::MaaController>,
     owns_handle: bool,
-    /// Allocation passed to `MaaCustomControllerCreate` as `trans_arg`.
-    ///
-    /// Native callbacks run on the controller action thread, and synchronously from
-    /// getters such as `MaaControllerConnected` while a caller holds a clone. The
-    /// allocation is freed only after `MaaControllerDestroy` returns: `~ControllerAgent`
-    /// joins the action thread before returning, and Rust ownership keeps the controller
-    /// alive for the duration of synchronous getters.
-    custom_callback_ptr: Option<usize>,
-    _retained_handles: Vec<Arc<ControllerInner>>,
+    // Kept alive until the native controller is destroyed in Drop.
+    _backing: Option<Arc<dyn Send + Sync>>,
     callbacks: Mutex<HashMap<sys::MaaSinkId, usize>>,
     event_sinks: Mutex<HashMap<sys::MaaSinkId, usize>>,
 }
@@ -55,7 +48,96 @@ impl std::fmt::Debug for Controller {
     }
 }
 
+impl common::BrowserConnection {
+    // Native calls borrow all strings only until they return.
+    pub(crate) fn with_raw<T>(
+        &self,
+        call: impl FnOnce(&sys::MaaBrowserConnection) -> MaaResult<T>,
+    ) -> MaaResult<T> {
+        use std::ptr::null;
+        let mut raw = sys::MaaBrowserConnection {
+            mode: sys::MaaBrowserConnectionModeEnum_MaaBrowserConnectionMode_Attach as i32,
+            user_data_dir: null(),
+            endpoint: null(),
+            url: null(),
+            executable: null(),
+            headless: 0,
+            width: 0,
+            height: 0,
+        };
+        let (dir, exe, address);
+        match self {
+            Self::Attach { user_data_dir } => {
+                dir = user_data_dir.as_deref().map(CString::new).transpose()?;
+                raw.user_data_dir = dir.as_ref().map_or(null(), |s| s.as_ptr());
+            }
+            Self::Endpoint { endpoint } => {
+                address = CString::new(endpoint.as_str())?;
+                raw.mode =
+                    sys::MaaBrowserConnectionModeEnum_MaaBrowserConnectionMode_Endpoint as i32;
+                raw.endpoint = address.as_ptr();
+            }
+            Self::Launch {
+                url,
+                executable,
+                user_data_dir,
+                headless,
+                width,
+                height,
+            } => {
+                match (width, height) {
+                    (Some(w @ 1..=16384), Some(h @ 1..=16384)) => {
+                        raw.width = *w;
+                        raw.height = *h;
+                    }
+                    (None, None) => {}
+                    _ => {
+                        return Err(MaaError::InvalidConfig(
+                            "Browser width and height must both be in 1..=16384".into(),
+                        ));
+                    }
+                }
+                dir = user_data_dir.as_deref().map(CString::new).transpose()?;
+                exe = executable.as_deref().map(CString::new).transpose()?;
+                address = CString::new(url.as_str())?;
+                raw.mode = sys::MaaBrowserConnectionModeEnum_MaaBrowserConnectionMode_Launch as i32;
+                raw.url = address.as_ptr();
+                raw.user_data_dir = dir.as_ref().map_or(null(), |s| s.as_ptr());
+                raw.executable = exe.as_ref().map_or(null(), |s| s.as_ptr());
+                raw.headless = *headless as u8;
+            }
+        }
+        call(&raw)
+    }
+}
+
 impl Controller {
+    /// Use an enumerated target for Attach or Endpoint, and an empty target for Launch.
+    /// Launch opens the URL on connection and closes the owned browser on destruction.
+    pub fn new_browser(
+        target_id: &str,
+        connection: &common::BrowserConnection,
+        input: common::BrowserInputMethod,
+    ) -> MaaResult<Self> {
+        let target = CString::new(target_id)?;
+        if target_id.is_empty() != matches!(connection, common::BrowserConnection::Launch { .. }) {
+            return Err(MaaError::InvalidConfig(
+                "Only Launch takes an empty browser target".into(),
+            ));
+        }
+        connection.with_raw(|raw| {
+            #[cfg(feature = "dynamic")]
+            let create = sys::loaded_library()
+                .and_then(|lib| lib.MaaBrowserControllerCreate.as_ref().ok())
+                .ok_or_else(|| {
+                    MaaError::InvalidArgument("Browser is unavailable in this runtime".into())
+                })?;
+            #[cfg(not(feature = "dynamic"))]
+            let create = sys::MaaBrowserControllerCreate;
+            Self::from_handle(unsafe { create(target.as_ptr(), raw, input as u64) })
+        })
+    }
+
     /// Create a new ADB controller for Android device control.
     ///
     /// # Arguments
@@ -130,7 +212,93 @@ impl Controller {
         }
     }
 
-    /// Create a new Win32 controller for Windows window control.
+    /// Create an unconnected HarmonyOS controller using the supplied HDC executable.
+    ///
+    /// Prefer [`HarmonyOSControllerBuilder`] for the standard options. This
+    /// constructor allows overriding `config` and `agent_path`, which are
+    /// reserved in MaaFramework 6.1. `config` must be a JSON object or this
+    /// returns [`MaaError::InvalidConfig`].
+    ///
+    /// An empty serial selects the only attached device. Independent touch
+    /// down/move/up and key down/up are not supported. MaaFramework does not
+    /// distribute HDC.
+    pub fn new_harmonyos(
+        hdc_path: &str,
+        serial: &str,
+        screencap: common::HarmonyOSScreencapMethod,
+        input: common::HarmonyOSInputMethod,
+        config: &str,
+        agent_path: &str,
+    ) -> MaaResult<Self> {
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(config).map_err(
+            |_| MaaError::InvalidConfig("HarmonyOS config must be a JSON object".into()),
+        )?;
+        let path = CString::new(hdc_path)?;
+        let serial = CString::new(serial)?;
+        let config = CString::new(config)?;
+        let agent = CString::new(agent_path)?;
+        #[cfg(feature = "dynamic")]
+        let create = sys::loaded_library()
+            .and_then(|lib| lib.MaaHarmonyOSControllerCreate.as_ref().ok())
+            .ok_or_else(|| {
+                MaaError::InvalidArgument("HarmonyOS is unavailable in this runtime".into())
+            })?;
+        #[cfg(not(feature = "dynamic"))]
+        let create = sys::MaaHarmonyOSControllerCreate;
+        let handle = unsafe {
+            create(
+                path.as_ptr(),
+                serial.as_ptr(),
+                screencap.bits(),
+                input.bits(),
+                config.as_ptr(),
+                agent.as_ptr(),
+            )
+        };
+        Self::from_handle(handle)
+    }
+
+    /// Create an unconnected controller for an IPC Controller Provider.
+    ///
+    /// `connection` is the Provider's JSON descriptor containing a loopback TCP
+    /// endpoint and token. Treat it as a credential. Call [`Self::post_connection`]
+    /// and wait for [`common::MaaStatus::SUCCEEDED`] before binding a tasker or
+    /// issuing operations. The caller manages the external Provider's lifetime.
+    pub fn new_ipc(connection: &str) -> MaaResult<Self> {
+        Self::ipc_handle(connection).map(Self::new_owned)
+    }
+
+    fn ipc_handle(connection: &str) -> MaaResult<NonNull<sys::MaaController>> {
+        // NulError retains its input, which would expose the token through Debug.
+        let connection = CString::new(connection).map_err(|_| {
+            MaaError::InvalidArgument("IPC connection descriptor contains a NUL byte".into())
+        })?;
+        #[cfg(feature = "dynamic")]
+        let create = sys::loaded_library()
+            .and_then(|lib| lib.MaaIpcControllerCreate.as_ref().ok())
+            .ok_or_else(|| {
+                MaaError::InvalidArgument("IPC is unavailable in this runtime".into())
+            })?;
+        #[cfg(not(feature = "dynamic"))]
+        let create = sys::MaaIpcControllerCreate;
+        NonNull::new(unsafe { create(connection.as_ptr()) }).ok_or(MaaError::FrameworkError(-1))
+    }
+
+    /// Create an unconnected IPC controller that owns the Windows child session.
+    ///
+    /// Call [`Self::post_connection`] and wait for [`common::MaaStatus::SUCCEEDED`]
+    /// before using the controller. It controls the entire child desktop, not an
+    /// individual app window. The IPC protocol does not support `BindTarget`.
+    /// Keeps the bundled Provider alive until the last controller or bound
+    /// tasker releases it.
+    #[cfg(feature = "toolkit")]
+    pub fn from_win32_child_session(session: crate::toolkit::Win32ChildSession) -> MaaResult<Self> {
+        let handle = Self::ipc_handle(session.connection())?;
+        Ok(Self::new_with_backing(handle, Some(Arc::new(session))))
+    }
+
+    /// Create a Win32 controller. Pass a null window handle to use the desktop
+    /// or select a window later with a `BindTarget` pipeline action.
     #[cfg(feature = "win32")]
     pub fn new_win32(
         hwnd: *mut c_void,
@@ -145,12 +313,31 @@ impl Controller {
         Self::from_handle(handle)
     }
 
-    /// Create a new macOS controller for native macOS window control.
+    /// Create a macOS controller for a native window, including iOS apps running on macOS.
     ///
-    /// # Arguments
-    /// * `window_id` - Target `CGWindowID` (use `0` for desktop)
-    /// * `screencap_method` - macOS screenshot method
-    /// * `input_method` - macOS input method
+    /// `window_id` is the target `CGWindowID` (`0` selects the desktop).
+    /// Select a single screencap method and a single input method.
+    ///
+    /// The experimental `MaaMacOSInputMethod_Gesture` input method requires
+    /// MaaFramework v6.1.0-beta.2 or newer and macOS Accessibility permission.
+    /// It targets native iOS apps without PlayCover, supports background
+    /// gestures for contact 0 only, and does not support scrolling or hovering.
+    /// ScreenCaptureKit requires macOS 14 or newer and separate Screen Recording permission.
+    ///
+    /// ```no_run
+    /// use maa_framework::{controller::Controller, sys};
+    ///
+    /// # fn connect(window_id: u32) -> maa_framework::MaaResult<()> {
+    /// let controller = Controller::new_macos(
+    ///     window_id,
+    ///     sys::MaaMacOSScreencapMethod_ScreenCaptureKit.into(),
+    ///     sys::MaaMacOSInputMethod_Gesture.into(),
+    /// )?;
+    /// let id = controller.post_connection()?;
+    /// assert!(controller.wait(id).succeeded());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn new_macos(
         window_id: u32,
         screencap_method: sys::MaaMacOSScreencapMethod,
@@ -190,6 +377,42 @@ impl Controller {
         #[cfg(not(feature = "dynamic"))]
         let handle = unsafe { sys::MaaAndroidNativeControllerCreate(c_config.as_ptr()) };
 
+        Self::from_handle(handle)
+    }
+
+    /// Create an iOS controller using a running XDeviceBridge server.
+    ///
+    /// Creation does not connect the device; call [`Self::post_connection`].
+    /// XDeviceBridge owns pairing credentials and DDI setup.
+    ///
+    /// # Arguments
+    /// * `udid` - Device UDID (required)
+    /// * `screencap_methods` - Permitted capture backends
+    /// * `connection_method` - Transport selection
+    /// * `config` - Serialized to JSON: `server_port`, `wifi_address`, `wifi_port`,
+    ///   `shared_control`, `max_bitrate`, `max_fps` and `hardware_decode`
+    pub fn new_ios<T: Serialize>(
+        udid: &str,
+        screencap_methods: common::IosScreencapMethod,
+        connection_method: common::IosConnectionMethod,
+        config: &T,
+    ) -> MaaResult<Self> {
+        if udid.is_empty() {
+            return Err(MaaError::InvalidArgument("iOS UDID is empty".to_string()));
+        }
+        let config_json = serde_json::to_string(config).map_err(|e| {
+            MaaError::InvalidConfig(format!("Failed to serialize iOS controller config: {}", e))
+        })?;
+        let c_udid = CString::new(udid)?;
+        let c_config = CString::new(config_json)?;
+        let handle = unsafe {
+            sys::MaaIOSControllerCreate(
+                c_udid.as_ptr(),
+                screencap_methods.bits(),
+                connection_method as sys::MaaIOSConnectionMethod,
+                c_config.as_ptr(),
+            )
+        };
         Self::from_handle(handle)
     }
 
@@ -317,36 +540,71 @@ impl Controller {
     pub fn new_custom<T: crate::custom_controller::CustomControllerCallback + 'static>(
         callback: T,
     ) -> MaaResult<Self> {
-        let boxed: Box<Box<dyn crate::custom_controller::CustomControllerCallback>> =
-            Box::new(Box::new(callback));
-        let cb_ptr = Box::into_raw(boxed) as *mut c_void;
+        let state: Arc<Box<dyn crate::custom_controller::CustomControllerCallback>> =
+            Arc::new(Box::new(callback));
         let callbacks = crate::custom_controller::get_callbacks();
-        let handle =
-            unsafe { sys::MaaCustomControllerCreate(callbacks as *const _ as *mut _, cb_ptr) };
-
-        Self::from_custom_handle(handle, cb_ptr)
+        let cb_ptr = Arc::as_ptr(&state).cast_mut().cast();
+        #[cfg(feature = "dynamic")]
+        let library = sys::loaded_library()
+            .ok_or_else(|| MaaError::InvalidArgument("MaaFramework library not loaded".into()))?;
+        #[cfg(not(feature = "dynamic"))]
+        let handle = unsafe {
+            sys::MaaCustomControllerCreateV2(
+                callbacks,
+                cb_ptr,
+                sys::MAA_CUSTOM_CONTROLLER_ABI_VERSION,
+                std::mem::size_of_val(callbacks) as sys::MaaSize,
+            )
+        };
+        #[cfg(feature = "dynamic")]
+        let handle = match &library.MaaCustomControllerCreateV2 {
+            Ok(create) => unsafe {
+                create(
+                    callbacks,
+                    cb_ptr,
+                    sys::MAA_CUSTOM_CONTROLLER_ABI_VERSION,
+                    std::mem::size_of_val(callbacks) as sys::MaaSize,
+                )
+            },
+            // Libraries with replay support share this 21-slot legacy callback layout.
+            Err(_) if library.MaaReplayControllerCreate.is_ok() => unsafe {
+                sys::MaaCustomControllerCreate(std::ptr::from_ref(callbacks).cast_mut(), cb_ptr)
+            },
+            Err(_) => {
+                return Err(MaaError::InvalidArgument(
+                    "Incompatible custom controller ABI".into(),
+                ));
+            }
+        };
+        NonNull::new(handle)
+            .map(|ptr| Self::new_with_backing(ptr, Some(state)))
+            .ok_or(MaaError::FrameworkError(-1))
     }
 
-    /// Wraps the result of `MaaCustomControllerCreate`.
+    /// Load a native control unit from its UTF-8 library path and JSON configuration.
     ///
-    /// Takes ownership of `cb_ptr` in both branches: it is either recorded for release
-    /// after native destroy, or freed immediately when native rejected the handle.
-    #[cfg(feature = "custom")]
-    fn from_custom_handle(handle: *mut sys::MaaController, cb_ptr: *mut c_void) -> MaaResult<Self> {
-        if let Some(ptr) = NonNull::new(handle) {
-            Ok(Self::new_with_retained_and_callback(
-                ptr,
-                Vec::new(),
-                Some(cb_ptr),
-            ))
-        } else {
-            unsafe {
-                let _ = Box::from_raw(
-                    cb_ptr as *mut Box<dyn crate::custom_controller::CustomControllerCallback>,
-                );
-            }
-            Err(MaaError::FrameworkError(-1))
-        }
+    /// # Safety
+    ///
+    /// Loading the library executes its native code. The caller must ensure
+    /// the library is trusted and implements the MaaFramework control unit ABI.
+    pub unsafe fn new_custom_from_library(
+        library_path: &str,
+        config: &serde_json::Map<String, serde_json::Value>,
+    ) -> MaaResult<Self> {
+        let path = CString::new(library_path)?;
+        let config = CString::new(serde_json::to_string(config)?)?;
+        #[cfg(feature = "dynamic")]
+        let create = sys::loaded_library()
+            .and_then(|lib| lib.MaaCustomControllerCreateFromLibrary.as_ref().ok())
+            .ok_or_else(|| {
+                MaaError::InvalidArgument(
+                    "Native controller libraries are unavailable in this runtime".into(),
+                )
+            })?;
+        #[cfg(not(feature = "dynamic"))]
+        let create = sys::MaaCustomControllerCreateFromLibrary;
+        let handle = unsafe { create(path.as_ptr(), config.as_ptr()) };
+        Self::from_handle(handle)
     }
 
     /// Helper to create controller from raw handle.
@@ -359,27 +617,18 @@ impl Controller {
     }
 
     fn new_owned(handle: NonNull<sys::MaaController>) -> Self {
-        Self::new_with_retained(handle, Vec::new())
+        Self::new_with_backing(handle, None)
     }
 
-    fn new_with_retained(
+    fn new_with_backing(
         handle: NonNull<sys::MaaController>,
-        retained_handles: Vec<Arc<ControllerInner>>,
-    ) -> Self {
-        Self::new_with_retained_and_callback(handle, retained_handles, None)
-    }
-
-    fn new_with_retained_and_callback(
-        handle: NonNull<sys::MaaController>,
-        retained_handles: Vec<Arc<ControllerInner>>,
-        custom_callback_ptr: Option<*mut c_void>,
+        backing: Option<Arc<dyn Send + Sync>>,
     ) -> Self {
         Self {
             inner: Arc::new(ControllerInner {
                 handle,
                 owns_handle: true,
-                custom_callback_ptr: custom_callback_ptr.map(|ptr| ptr as usize),
-                _retained_handles: retained_handles,
+                _backing: backing,
                 callbacks: Mutex::new(HashMap::new()),
                 event_sinks: Mutex::new(HashMap::new()),
             }),
@@ -387,6 +636,8 @@ impl Controller {
     }
 
     /// Post a click action at the specified coordinates.
+    ///
+    /// Coordinates are in the scaled space of [`Self::cached_image`]; the framework maps them back to raw device pixels.
     pub fn post_click(&self, x: i32, y: i32) -> MaaResult<common::MaaId> {
         let id = unsafe { sys::MaaControllerPostClick(self.inner.handle.as_ptr(), x, y) };
         Ok(id)
@@ -465,6 +716,9 @@ impl Controller {
 
     /// Post a shell command execution on controllers that support shell access.
     ///
+    /// On HarmonyOS, success means HDC completed the transport. It does not
+    /// reflect the exit status of the command on the device.
+    ///
     /// # Arguments
     /// * `cmd` - Shell command to execute
     /// * `timeout` - Timeout in milliseconds
@@ -534,6 +788,9 @@ impl Controller {
     }
 
     /// Returns the underlying raw controller handle.
+    ///
+    /// Keep this controller alive while native callers use the handle, including
+    /// any control units they retain from it through the raw C API.
     #[inline]
     pub fn raw(&self) -> *mut sys::MaaController {
         self.inner.handle.as_ptr()
@@ -646,10 +903,17 @@ impl Controller {
 
     // === App control ===
 
-    /// Start an application.
+    /// Post a request to start an application.
     ///
-    /// # Arguments
-    /// * `intent` - Package name or activity (ADB), executable path or command line (Win32).
+    /// `intent` is a package name or activity for ADB and an executable path or
+    /// command line for native Win32. An IPC Provider defines the format it accepts.
+    /// With the bundled Windows Provider, pass a Windows command line that runs in
+    /// the Provider's session. Prefer an absolute executable path and double-quote
+    /// paths with spaces.
+    ///
+    /// Check the operation ID with [`Self::wait`]. A Provider's rejection produces
+    /// [`common::MaaStatus::FAILED`]. Success from the bundled Windows Provider means
+    /// the process started, not that its window is ready.
     pub fn post_start_app(&self, intent: &str) -> MaaResult<common::MaaId> {
         let c_intent = CString::new(intent)?;
         let id = unsafe {
@@ -658,11 +922,16 @@ impl Controller {
         Ok(id)
     }
 
-    /// Stop an application.
+    /// Post a request to stop an application.
     ///
-    /// # Arguments
-    /// * `intent` - Package name (ADB), process name (Win32). An empty string on Win32
-    ///   stops the process associated with the controller's window.
+    /// `intent` is a package name for ADB and a process name for native Win32.
+    /// For native Win32, an empty string stops the controller's window process.
+    /// An IPC Provider defines the format it accepts. With the bundled Windows
+    /// Provider, pass an executable name such as `Example.exe`, not an empty string
+    /// or full path. It can stop multiple matches, all in its own Windows session.
+    ///
+    /// Check the operation ID with [`Self::wait`]. An IPC Provider's rejection
+    /// produces [`common::MaaStatus::FAILED`], not a Rust error from this call.
     pub fn post_stop_app(&self, intent: &str) -> MaaResult<common::MaaId> {
         let c_intent = CString::new(intent)?;
         let id =
@@ -686,8 +955,9 @@ impl Controller {
 
     /// Post an inactive request to the controller.
     ///
-    /// For Win32 controllers, this restores window position (removes topmost) and unblocks user input.
-    /// For other controllers, this is a no-op that always succeeds.
+    /// Win32 restores window position (removes topmost) and unblocks user input.
+    /// HarmonyOS attempts temporary-file cleanup without disconnecting. Other
+    /// controllers do nothing.
     pub fn post_inactive(&self) -> MaaResult<common::MaaId> {
         let id = unsafe { sys::MaaControllerPostInactive(self.inner.handle.as_ptr()) };
         Ok(id)
@@ -880,7 +1150,7 @@ impl Controller {
         let handle = unsafe { sys::MaaRecordControllerCreate(inner.raw(), c_recording.as_ptr()) };
 
         if let Some(ptr) = NonNull::new(handle) {
-            Ok(Self::new_with_retained(ptr, vec![Arc::clone(&inner.inner)]))
+            Ok(Self::new_with_backing(ptr, Some(inner.inner.clone())))
         } else {
             Err(MaaError::FrameworkError(-1))
         }
@@ -989,13 +1259,6 @@ impl Drop for ControllerInner {
                     crate::callback::EventCallback::drop_sink(ptr as *mut c_void);
                 }
                 sys::MaaControllerDestroy(self.handle.as_ptr());
-                if let Some(ptr) = self.custom_callback_ptr.take() {
-                    // SAFETY: this allocation was created by new_custom and is freed only here,
-                    // after the native controller has been destroyed.
-                    drop(Box::from_raw(
-                        ptr as *mut Box<dyn crate::custom_controller::CustomControllerCallback>,
-                    ));
-                }
             }
         }
     }
@@ -1065,13 +1328,79 @@ impl AdbControllerBuilder {
     }
 }
 
+/// Builds a HarmonyOS controller with the default HDC capture and input methods.
+///
+/// You must supply the HDC executable. By default, the controller selects the
+/// only attached device and passes an empty JSON object and empty agent path
+/// for the reserved runtime options.
+///
+/// ```no_run
+/// # fn main() -> maa_framework::MaaResult<()> {
+/// use maa_framework::controller::HarmonyOSControllerBuilder;
+///
+/// # #[cfg(feature = "dynamic")]
+/// # maa_framework::load_library(std::path::Path::new("MaaFramework.dll"))
+/// #     .expect("load MaaFramework");
+/// let controller = HarmonyOSControllerBuilder::new("hdc").build()?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct HarmonyOSControllerBuilder {
+    hdc_path: String,
+    serial: String,
+    screencap_methods: common::HarmonyOSScreencapMethod,
+    input_methods: common::HarmonyOSInputMethod,
+}
+
+impl HarmonyOSControllerBuilder {
+    /// Use the supplied HDC executable.
+    pub fn new(hdc_path: &str) -> Self {
+        Self {
+            hdc_path: hdc_path.to_owned(),
+            serial: String::new(),
+            screencap_methods: Default::default(),
+            input_methods: Default::default(),
+        }
+    }
+
+    /// Select a device by serial. An empty serial selects the only attached device.
+    pub fn serial(mut self, serial: &str) -> Self {
+        self.serial = serial.to_owned();
+        self
+    }
+
+    /// Set the permitted screencap methods.
+    pub fn screencap_methods(mut self, methods: common::HarmonyOSScreencapMethod) -> Self {
+        self.screencap_methods = methods;
+        self
+    }
+
+    /// Set the permitted input methods.
+    pub fn input_methods(mut self, methods: common::HarmonyOSInputMethod) -> Self {
+        self.input_methods = methods;
+        self
+    }
+
+    /// Create the unconnected controller. Call [`Controller::post_connection`] to connect.
+    pub fn build(self) -> MaaResult<Controller> {
+        Controller::new_harmonyos(
+            &self.hdc_path,
+            &self.serial,
+            self.screencap_methods,
+            self.input_methods,
+            "{}",
+            "",
+        )
+    }
+}
+
 /// A borrowed reference to a Controller.
 ///
-/// This is a non-owning view that can be used for read-only operations.
-/// It does NOT call destroy when dropped and should only be used while
-/// the underlying Controller is still alive.
+/// A read-only view obtained from a tasker. When Rust owns the bound controller,
+/// the view keeps it alive across subsequent tasker rebindings.
 pub struct ControllerRef<'a> {
     handle: *mut sys::MaaController,
+    _owner: Option<Controller>,
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -1084,12 +1413,16 @@ impl<'a> std::fmt::Debug for ControllerRef<'a> {
 }
 
 impl<'a> ControllerRef<'a> {
-    pub(crate) fn from_ptr(handle: *mut sys::MaaController) -> Option<Self> {
+    pub(crate) fn from_ptr(
+        handle: *mut sys::MaaController,
+        owner: Option<Controller>,
+    ) -> Option<Self> {
         if handle.is_null() {
             None
         } else {
             Some(Self {
                 handle,
+                _owner: owner,
                 _marker: std::marker::PhantomData,
             })
         }
@@ -1162,39 +1495,5 @@ impl<'a> ControllerRef<'a> {
     /// Get raw handle.
     pub fn raw(&self) -> *mut sys::MaaController {
         self.handle
-    }
-}
-
-#[cfg(all(test, feature = "custom"))]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct DropCounter(Arc<AtomicUsize>);
-
-    impl crate::custom_controller::CustomControllerCallback for DropCounter {
-        fn connect(&self) -> bool {
-            true
-        }
-    }
-
-    impl Drop for DropCounter {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn rejected_custom_handle_releases_callback_once() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let boxed: Box<Box<dyn crate::custom_controller::CustomControllerCallback>> =
-            Box::new(Box::new(DropCounter(drops.clone())));
-        let cb_ptr = Box::into_raw(boxed) as *mut c_void;
-
-        let result = Controller::from_custom_handle(std::ptr::null_mut(), cb_ptr);
-
-        assert!(result.is_err());
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-        assert_eq!(Arc::strong_count(&drops), 1);
     }
 }

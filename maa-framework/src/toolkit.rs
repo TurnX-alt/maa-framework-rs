@@ -3,9 +3,103 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{MaaError, MaaResult, common, sys};
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Owns the bundled Windows Provider and its RDP child desktop.
+/// Dropping the session stops the Provider and disconnects the desktop without
+/// logging out or closing apps. Teardown waits for the native Provider to exit,
+/// so release the last session owner on a worker thread if the UI must stay responsive.
+#[cfg(feature = "toolkit")]
+pub struct Win32ChildSession {
+    handle: std::ptr::NonNull<sys::MaaToolkitWin32ChildSession>,
+    connection: String,
+}
+
+// The native handle owns its own apartment thread. Only Drop touches it after startup.
+#[cfg(feature = "toolkit")]
+unsafe impl Send for Win32ChildSession {}
+#[cfg(feature = "toolkit")]
+unsafe impl Sync for Win32ChildSession {}
+
+#[cfg(feature = "toolkit")]
+impl Win32ChildSession {
+    /// Start the Provider on the current user's Windows RDP child desktop.
+    ///
+    /// Call from a worker thread because Windows may prompt for sign-in.
+    /// Requires `MaaControllerProvider.exe` alongside `MaaToolkit.dll`.
+    /// Returns an error if the runtime or platform does not support child sessions.
+    /// Use [`crate::controller::Controller::from_win32_child_session`] to let
+    /// the resulting controller keep this session alive.
+    pub fn start() -> MaaResult<Self> {
+        #[cfg(feature = "dynamic")]
+        {
+            let lib = sys::loaded_library().ok_or_else(|| {
+                MaaError::InvalidArgument("MaaFramework library not loaded".into())
+            })?;
+            // Check IPC up front so the sign-in prompt is not wasted on a Provider no controller can use.
+            if lib.MaaToolkitWin32ChildSessionStartProvider.is_err()
+                || lib.MaaToolkitWin32ChildSessionDestroy.is_err()
+                || lib.MaaIpcControllerCreate.is_err()
+            {
+                return Err(MaaError::InvalidArgument(
+                    "Child sessions require MaaFramework 6.1 with IPC".into(),
+                ));
+            }
+        }
+        let buffer = crate::buffer::MaaStringBuffer::new()?;
+        let handle = std::ptr::NonNull::new(unsafe {
+            sys::MaaToolkitWin32ChildSessionStartProvider(buffer.raw())
+        })
+        .ok_or(MaaError::DeviceConnectionFailed)?;
+        let mut session = Self {
+            handle,
+            connection: String::new(),
+        };
+        let connection = std::str::from_utf8(buffer.as_bytes())?;
+        if connection.is_empty() {
+            return Err(MaaError::DeviceConnectionFailed);
+        }
+        session.connection = connection.to_owned();
+        Ok(session)
+    }
+
+    /// The descriptor contains a per-launch token and should not be logged or persisted.
+    /// If you pass it directly to [`crate::controller::Controller::new_ipc`], keep
+    /// this session alive until the controller is no longer in use.
+    pub fn connection(&self) -> &str {
+        &self.connection
+    }
+}
+
+#[cfg(feature = "toolkit")]
+impl Drop for Win32ChildSession {
+    fn drop(&mut self) {
+        // The native destructor waits for the Provider's worker thread to stop.
+        unsafe { sys::MaaToolkitWin32ChildSessionDestroy(self.handle.as_ptr()) }
+    }
+}
+
+/// An online HarmonyOS device discovered through HDC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarmonyOSDevice {
+    pub name: String,
+    pub hdc_path: String,
+    pub hdc_serial: String,
+    pub screencap_methods: u64,
+    pub input_methods: u64,
+    pub config: String,
+}
+
+/// An HTTP(S) tab available to a browser controller.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserPage {
+    pub target_id: String,
+    pub title: String,
+    pub url: String,
+}
 
 /// Information about a connected ADB device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +116,21 @@ pub struct AdbDevice {
     pub input_methods: u64,
     /// Device configuration as JSON.
     pub config: serde_json::Value,
+}
+
+/// Information about a discovered iOS device.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IosDevice {
+    /// Device display name.
+    pub name: String,
+    /// Device UDID.
+    pub udid: String,
+    /// `discovered`, `paired` or `connected`; a record does not prove connectivity.
+    pub state: String,
+    /// Transport candidates with address, port, interface and pairing state.
+    pub connections: Vec<serde_json::Value>,
+    /// Supported screencap methods (bitflags).
+    pub screencap_methods: u64,
 }
 
 /// Information about a desktop window or Wayland display.
@@ -189,6 +298,229 @@ impl Toolkit {
         }
     }
 
+    /// Find online devices using the default HDC search or a specified executable.
+    pub fn find_harmonyos_devices(hdc_path: Option<&str>) -> MaaResult<Vec<HarmonyOSDevice>> {
+        if crate::is_agent_server_context() {
+            return Err(Self::unsupported("Toolkit::find_harmonyos_devices"));
+        }
+        let hdc = hdc_path.map(CString::new).transpose()?;
+        #[cfg(feature = "dynamic")]
+        if sys::loaded_library().is_none_or(|lib| {
+            lib.MaaToolkitHarmonyOSDeviceListCreate.is_err()
+                || lib.MaaToolkitHarmonyOSDeviceListDestroy.is_err()
+                || lib.MaaToolkitHarmonyOSDeviceListSize.is_err()
+                || lib.MaaToolkitHarmonyOSDeviceListAt.is_err()
+                || lib.MaaToolkitHarmonyOSDeviceFind.is_err()
+                || lib.MaaToolkitHarmonyOSDeviceGetName.is_err()
+                || lib.MaaToolkitHarmonyOSDeviceGetHdcPath.is_err()
+                || lib.MaaToolkitHarmonyOSDeviceGetHdcSerial.is_err()
+                || lib.MaaToolkitHarmonyOSDeviceGetConfig.is_err()
+                || lib.MaaToolkitHarmonyOSDeviceGetScreencapMethods.is_err()
+                || lib.MaaToolkitHarmonyOSDeviceGetInputMethods.is_err()
+                || (hdc_path.is_some() && lib.MaaToolkitHarmonyOSDeviceFindSpecified.is_err())
+        }) {
+            return Err(MaaError::InvalidArgument(
+                "HarmonyOSDevice discovery is unavailable in this runtime".into(),
+            ));
+        }
+        // The guard keeps the list and its borrowed entries alive while we copy the strings.
+        unsafe {
+            let list = sys::MaaToolkitHarmonyOSDeviceListCreate();
+            if list.is_null() {
+                return Err(MaaError::NullPointer);
+            }
+            let _guard = HarmonyOSDeviceListGuard(list);
+            let ok = match hdc {
+                Some(path) => sys::MaaToolkitHarmonyOSDeviceFindSpecified(path.as_ptr(), list),
+                None => sys::MaaToolkitHarmonyOSDeviceFind(list),
+            };
+            if ok == 0 {
+                return Err(MaaError::DeviceConnectionFailed);
+            }
+            let count = sys::MaaToolkitHarmonyOSDeviceListSize(list);
+            let mut items = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let item = sys::MaaToolkitHarmonyOSDeviceListAt(list, i);
+                if item.is_null() {
+                    return Err(MaaError::NullPointer);
+                }
+                items.push(HarmonyOSDevice {
+                    name: CStr::from_ptr(sys::MaaToolkitHarmonyOSDeviceGetName(item))
+                        .to_string_lossy()
+                        .into_owned(),
+                    hdc_path: CStr::from_ptr(sys::MaaToolkitHarmonyOSDeviceGetHdcPath(item))
+                        .to_string_lossy()
+                        .into_owned(),
+                    hdc_serial: CStr::from_ptr(sys::MaaToolkitHarmonyOSDeviceGetHdcSerial(item))
+                        .to_string_lossy()
+                        .into_owned(),
+                    config: CStr::from_ptr(sys::MaaToolkitHarmonyOSDeviceGetConfig(item))
+                        .to_string_lossy()
+                        .into_owned(),
+                    screencap_methods: sys::MaaToolkitHarmonyOSDeviceGetScreencapMethods(item),
+                    input_methods: sys::MaaToolkitHarmonyOSDeviceGetInputMethods(item),
+                });
+            }
+            Ok(items)
+        }
+    }
+
+    /// Enumerate HTTP(S) tabs for Attach or Endpoint. Chrome may ask for approval.
+    pub fn find_browser_pages(
+        connection: &common::BrowserConnection,
+    ) -> MaaResult<Vec<BrowserPage>> {
+        if crate::is_agent_server_context() {
+            return Err(Self::unsupported("Toolkit::find_browser_pages"));
+        }
+        if matches!(connection, common::BrowserConnection::Launch { .. }) {
+            return Err(MaaError::InvalidArgument(
+                "Launch does not enumerate pages".into(),
+            ));
+        }
+        connection.with_raw(|raw| {
+            #[cfg(feature = "dynamic")]
+            if sys::loaded_library().is_none_or(|lib| {
+                lib.MaaToolkitBrowserPageListCreate.is_err()
+                    || lib.MaaToolkitBrowserPageListDestroy.is_err()
+                    || lib.MaaToolkitBrowserPageListSize.is_err()
+                    || lib.MaaToolkitBrowserPageListAt.is_err()
+                    || lib.MaaToolkitBrowserPageFindAll.is_err()
+                    || lib.MaaToolkitBrowserPageGetTargetId.is_err()
+                    || lib.MaaToolkitBrowserPageGetTitle.is_err()
+                    || lib.MaaToolkitBrowserPageGetUrl.is_err()
+            }) {
+                return Err(MaaError::InvalidArgument(
+                    "BrowserPage discovery is unavailable in this runtime".into(),
+                ));
+            }
+            // The guard keeps the list and its borrowed entries alive while we copy the strings.
+            unsafe {
+                let list = sys::MaaToolkitBrowserPageListCreate();
+                if list.is_null() {
+                    return Err(MaaError::NullPointer);
+                }
+                let _guard = BrowserPageListGuard(list);
+                let ok = sys::MaaToolkitBrowserPageFindAll(raw, list);
+                if ok == 0 {
+                    return Err(MaaError::DeviceConnectionFailed);
+                }
+                let count = sys::MaaToolkitBrowserPageListSize(list);
+                let mut items = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let item = sys::MaaToolkitBrowserPageListAt(list, i);
+                    if item.is_null() {
+                        return Err(MaaError::NullPointer);
+                    }
+                    items.push(BrowserPage {
+                        target_id: CStr::from_ptr(sys::MaaToolkitBrowserPageGetTargetId(item))
+                            .to_string_lossy()
+                            .into_owned(),
+                        title: CStr::from_ptr(sys::MaaToolkitBrowserPageGetTitle(item))
+                            .to_string_lossy()
+                            .into_owned(),
+                        url: CStr::from_ptr(sys::MaaToolkitBrowserPageGetUrl(item))
+                            .to_string_lossy()
+                            .into_owned(),
+                    });
+                }
+                Ok(items)
+            }
+        })
+    }
+
+    /// Find iOS devices over USB and Wi-Fi using XDeviceBridge.
+    ///
+    /// Discovery does not pair devices, install DDI or start media.
+    /// Failure returns [`MaaError::IosDiscoveryFailed`] with the native warnings.
+    pub fn find_ios_devices() -> MaaResult<Vec<IosDevice>> {
+        if crate::is_agent_server_context() {
+            return Err(Self::unsupported("Toolkit::find_ios_devices"));
+        }
+        Self::find_ios_devices_impl(|list| unsafe { sys::MaaToolkitIOSDeviceFind(list) })
+    }
+
+    /// Find iOS devices with transport selection, options and cancellation.
+    ///
+    /// # Arguments
+    /// * `connection_method` - Transport to scan
+    /// * `options` - Serialized to JSON: `timeout_ms` (0..60000, default 3000) and `server_port`
+    /// * `cancel` - Set to `true` from another thread to cancel discovery
+    pub fn find_ios_devices_with_options<T: Serialize>(
+        connection_method: common::IosConnectionMethod,
+        options: &T,
+        cancel: Option<&AtomicBool>,
+    ) -> MaaResult<Vec<IosDevice>> {
+        if crate::is_agent_server_context() {
+            return Err(Self::unsupported("Toolkit::find_ios_devices_with_options"));
+        }
+        let c_options = CString::new(serde_json::to_string(options)?)?;
+        let (callback, userdata): (sys::MaaToolkitIOSDeviceCancelCallback, *mut c_void) =
+            match cancel {
+                Some(flag) => (
+                    Some(ios_discovery_cancelled),
+                    flag as *const AtomicBool as *mut c_void,
+                ),
+                None => (None, std::ptr::null_mut()),
+            };
+        Self::find_ios_devices_impl(|list| unsafe {
+            sys::MaaToolkitIOSDeviceFindWithOptions(
+                connection_method as sys::MaaIOSConnectionMethod,
+                c_options.as_ptr(),
+                callback,
+                userdata,
+                list,
+            )
+        })
+    }
+
+    fn find_ios_devices_impl(
+        find: impl FnOnce(*mut sys::MaaToolkitIOSDeviceList) -> sys::MaaBool,
+    ) -> MaaResult<Vec<IosDevice>> {
+        let list = unsafe { sys::MaaToolkitIOSDeviceListCreate() };
+        if list.is_null() {
+            return Err(MaaError::NullPointer);
+        }
+
+        let _guard = IosDeviceListGuard(list);
+
+        unsafe {
+            if find(list) == 0 {
+                let warnings = CStr::from_ptr(sys::MaaToolkitIOSDeviceListGetWarnings(list));
+                return Err(MaaError::IosDiscoveryFailed {
+                    warnings: serde_json::from_str(&warnings.to_string_lossy())?,
+                });
+            }
+
+            let count = sys::MaaToolkitIOSDeviceListSize(list);
+            let mut devices = Vec::with_capacity(count as usize);
+
+            for i in 0..count {
+                let device_ptr = sys::MaaToolkitIOSDeviceListAt(list, i);
+                if device_ptr.is_null() {
+                    continue;
+                }
+
+                let connections =
+                    CStr::from_ptr(sys::MaaToolkitIOSDeviceGetConnections(device_ptr));
+
+                devices.push(IosDevice {
+                    name: CStr::from_ptr(sys::MaaToolkitIOSDeviceGetName(device_ptr))
+                        .to_string_lossy()
+                        .into_owned(),
+                    udid: CStr::from_ptr(sys::MaaToolkitIOSDeviceGetUdid(device_ptr))
+                        .to_string_lossy()
+                        .into_owned(),
+                    state: CStr::from_ptr(sys::MaaToolkitIOSDeviceGetState(device_ptr))
+                        .to_string_lossy()
+                        .into_owned(),
+                    connections: serde_json::from_str(&connections.to_string_lossy())?,
+                    screencap_methods: sys::MaaToolkitIOSDeviceGetScreencapMethods(device_ptr),
+                });
+            }
+            Ok(devices)
+        }
+    }
+
     /// Find desktop windows on Windows/macOS or Wayland displays on Linux.
     ///
     /// # Returns
@@ -334,6 +666,32 @@ impl Toolkit {
     }
 }
 
+/// May run on a native worker thread; FindWithOptions joins it before returning.
+unsafe extern "C" fn ios_discovery_cancelled(userdata: *mut c_void) -> sys::MaaBool {
+    unsafe { &*(userdata as *const AtomicBool) }.load(Ordering::Relaxed) as sys::MaaBool
+}
+
+struct HarmonyOSDeviceListGuard(*mut sys::MaaToolkitHarmonyOSDeviceList);
+impl Drop for HarmonyOSDeviceListGuard {
+    fn drop(&mut self) {
+        unsafe { sys::MaaToolkitHarmonyOSDeviceListDestroy(self.0) }
+    }
+}
+
+struct BrowserPageListGuard(*mut sys::MaaToolkitBrowserPageList);
+impl Drop for BrowserPageListGuard {
+    fn drop(&mut self) {
+        unsafe { sys::MaaToolkitBrowserPageListDestroy(self.0) }
+    }
+}
+
+struct IosDeviceListGuard(*mut sys::MaaToolkitIOSDeviceList);
+impl Drop for IosDeviceListGuard {
+    fn drop(&mut self) {
+        unsafe { sys::MaaToolkitIOSDeviceListDestroy(self.0) }
+    }
+}
+
 struct AdbDeviceListGuard(*mut sys::MaaToolkitAdbDeviceList);
 impl Drop for AdbDeviceListGuard {
     fn drop(&mut self) {
@@ -379,6 +737,9 @@ impl PortalHelper {
 
     /// Open the ScreenCast portal stream (create DBus session, select sources,
     /// and start the stream).
+    ///
+    /// Opening again before [`get_pipewire_fd`](Self::get_pipewire_fd) replaces the
+    /// previous stream; after it, opening again fails, so use a new helper.
     pub fn open_stream(&self) -> MaaResult<()> {
         common::check_bool(unsafe { sys::MaaToolkitPortalHelperOpenStream(self.handle) })
     }
@@ -394,6 +755,10 @@ impl PortalHelper {
     }
 
     /// The PipeWire socket FD, or `-1` if the stream has not been opened yet.
+    ///
+    /// The first successful call transfers ownership to the caller: pass it to a consumer
+    /// that takes ownership (e.g. `pw_socket_fd`) or close it. Repeated calls return the
+    /// same FD; dropping the helper afterwards leaves the FD and its session alive.
     pub fn get_pipewire_fd(&self) -> i32 {
         unsafe { sys::MaaToolkitPortalHelperGetPipeWireFD(self.handle) }
     }

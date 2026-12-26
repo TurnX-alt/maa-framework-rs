@@ -55,6 +55,16 @@ impl Default for Target {
     }
 }
 
+/// How to choose a point within an action target rectangle.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PointMethod {
+    #[default]
+    Gaussian,
+    Uniform,
+    UniformInset,
+    Center,
+}
+
 /// Anchor configuration.
 ///
 /// Can be:
@@ -198,7 +208,7 @@ pub struct InlineRecognition {
 /// When all enabled candidates use DirectHit, MaaFramework skips recognition screenshots.
 /// Without a cached screenshot, coordinate targets use raw values plus offsets,
 /// without normalization or bounds checking. Image-dependent actions capture lazily.
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct DirectHit {
     /// Recognition region. Default: \\[0,0,0,0\\] (full screen).
     #[serde(default = "default_roi_zero")]
@@ -312,7 +322,7 @@ pub struct ColorMatch {
 /// Optical character recognition - finds and reads text.
 ///
 /// Uses OCR model to detect and recognize text in the specified region.
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct OCR {
     /// Expected text patterns (supports regex). Default: match all.
     #[serde(default, deserialize_with = "scalar_or_vec")]
@@ -338,12 +348,27 @@ pub struct OCR {
     /// Recognition only (skip detection, requires precise ROI). Default: false.
     #[serde(default)]
     pub only_rec: bool,
-    /// Model folder path relative to `model/ocr`. Default: root.
+    /// PPOCR model folder path relative to `model/ocr`. Default: root.
     #[serde(default)]
     pub model: String,
     /// Color filter expression. Default: empty.
     #[serde(default)]
     pub color_filter: String,
+    /// Numeric comparison on regex captures, e.g. `$2 > 50` or `$1 == $2`. Default: empty (disabled).
+    ///
+    /// `$0` is the whole match (the whole text when `expected` is empty); filtering precedes
+    /// `order_by` and `index`.
+    #[serde(default)]
+    pub condition: String,
+    /// OCR engine: `Default` (PPOCR) or `WeChatOCR`. Default: "Default".
+    ///
+    /// `WeChatOCR` requires [`Resource::configure_wechat_ocr`](crate::resource::Resource::configure_wechat_ocr),
+    /// `only_rec: false` and an empty `model`.
+    #[serde(
+        default = "default_ocr_engine",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub engine: String,
 }
 
 /// A neural network class selected by its index or label name.
@@ -451,6 +476,9 @@ pub struct CustomRecognition {
     /// Custom parameters passed to the handler.
     #[serde(default)]
     pub custom_recognition_param: Value,
+    /// Which result to select (0-indexed, negative for reverse). Default: 0.
+    #[serde(default)]
+    pub index: i32,
 }
 
 /// Logical AND recognition - all sub-recognitions must match.
@@ -488,11 +516,11 @@ pub struct Or {
 /// - Touch actions: `TouchDown`, `TouchMove`, [`TouchUp`]
 /// - Key actions: `ClickKey`, [`LongPressKey`], `KeyDown`, `KeyUp`
 /// - [`InputText`] - Text input
-/// - App control: `StartApp`, `StopApp`
+/// - App control: `StartApp`, `StopApp`, [`BindTarget`]
 /// - [`StopTask`] - Stop current task
 /// - [`Scroll`] - Mouse wheel scroll
 /// - [`Command`] - Execute local command
-/// - [`Shell`] - Execute ADB shell command
+/// - [`Shell`] - Execute a shell command on a supported controller
 /// - [`Screencap`] - Save screenshot to file
 /// - `Custom` - User-defined action
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -511,6 +539,7 @@ pub enum Action {
     KeyDown(SingleKey),
     KeyUp(SingleKey),
     InputText(InputText),
+    BindTarget(BindTarget),
     StartApp(App),
     StopApp(App),
     StopTask(StopTask),
@@ -534,11 +563,14 @@ pub struct StopTask {}
 /// Click/tap action.
 ///
 /// Performs a single tap at the target position.
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Click {
     /// Click target position. Default: recognized position.
     #[serde(default)]
     pub target: Target,
+    /// Point selection within the target rectangle.
+    #[serde(default)]
+    pub target_method: PointMethod,
     /// Offset applied to target.
     #[serde(default)]
     pub target_offset: Rect,
@@ -558,6 +590,9 @@ pub struct LongPress {
     /// Press target position. Default: recognized position.
     #[serde(default)]
     pub target: Target,
+    /// Point selection within the target rectangle.
+    #[serde(default)]
+    pub target_method: PointMethod,
     /// Offset applied to target.
     #[serde(default)]
     pub target_offset: Rect,
@@ -583,6 +618,9 @@ pub struct Swipe {
     /// Swipe start position. Default: recognized position.
     #[serde(default)]
     pub begin: Target,
+    /// Point selection for the swipe start.
+    #[serde(default)]
+    pub begin_method: PointMethod,
     /// Offset applied to begin.
     #[serde(default)]
     pub begin_offset: Rect,
@@ -592,6 +630,9 @@ pub struct Swipe {
         deserialize_with = "scalar_or_vec"
     )]
     pub end: Vec<Target>,
+    /// Point selection for swipe waypoints and the end.
+    #[serde(default)]
+    pub end_method: PointMethod,
     /// Offset(s) applied to end.
     #[serde(default = "default_rect_list_zero", deserialize_with = "scalar_or_vec")]
     pub end_offset: Vec<Rect>,
@@ -633,6 +674,9 @@ pub struct Touch {
     /// Touch target position. Default: recognized position.
     #[serde(default)]
     pub target: Target,
+    /// Point selection within the target rectangle.
+    #[serde(default)]
+    pub target_method: PointMethod,
     /// Offset applied to target.
     #[serde(default)]
     pub target_offset: Rect,
@@ -690,12 +734,65 @@ pub struct InputText {
     pub input_text: String,
 }
 
-/// App control action - for StartApp/StopApp.
+/// Select the window or primary display used by a Win32 controller.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct BindTarget {
+    /// Win32 window selection.
+    #[serde(default)]
+    pub win32: Win32Target,
+    /// Wait for a matching window in milliseconds. Zero searches once.
+    #[serde(default = "default_timeout")]
+    pub bind_timeout: i32,
+}
+
+/// Win32 bind target; with `Window`, exactly one visible top-level window must match.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[serde(default)]
+pub struct Win32Target {
+    /// Target kind. Default: `Window`.
+    pub method: Win32TargetMethod,
+    /// Window class name filter; supply this, `window_regex`, or both.
+    pub class_regex: String,
+    /// Window title filter; supply this, `class_regex`, or both.
+    pub window_regex: String,
+}
+
+/// Win32 bind target kind.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Win32TargetMethod {
+    /// A top-level window matched by the regex filters.
+    #[default]
+    Window,
+    /// The primary display; window filters are ignored.
+    Desktop,
+}
+
+/// App target for [`Action::StartApp`] and [`Action::StopApp`].
+///
+/// ```
+/// use maa_framework::pipeline::{Action, App};
+/// use serde_json::json;
+///
+/// let command = r#""C:\Program Files\Example\Example.exe" --windowed"#;
+/// let start = Action::StartApp(App { package: command.into() });
+/// let stop = Action::StopApp(App { package: "Example.exe".into() });
+/// assert_eq!(serde_json::to_value(start).unwrap(),
+///            json!({"type": "StartApp", "param": {"package": command}}));
+/// assert_eq!(serde_json::to_value(stop).unwrap(),
+///            json!({"type": "StopApp", "param": {"package": "Example.exe"}}));
+/// ```
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct App {
-    /// Package name or activity on ADB (e.g., "com.example.app"). Required.
-    /// On Win32, StartApp accepts an executable path or command line; StopApp accepts
-    /// a process name, or an empty string to stop the controller's window process.
+    /// App target passed to the active controller. The field is required.
+    ///
+    /// On ADB, use a package name or activity. On native Win32, `StartApp` takes
+    /// an executable path or command line and `StopApp` takes a process name or
+    /// an empty string for the controller's window process.
+    ///
+    /// With IPC, the Provider defines what this string means. The bundled Windows
+    /// Provider takes a Windows command line for `StartApp` and an executable
+    /// name (not a full path or empty string) for `StopApp`. Both actions run in
+    /// the Provider's session.
     pub package: String,
 }
 
@@ -705,6 +802,9 @@ pub struct Scroll {
     /// Scroll target position. Default: recognized position.
     #[serde(default)]
     pub target: Target,
+    /// Point selection within the target rectangle.
+    #[serde(default)]
+    pub target_method: PointMethod,
     /// Offset applied to target.
     #[serde(default)]
     pub target_offset: Rect,
@@ -729,7 +829,8 @@ pub struct Command {
     pub detach: bool,
 }
 
-/// Execute ADB shell command action.
+/// Execute a shell command on an ADB or HarmonyOS controller, or a custom
+/// controller that implements shell.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Shell {
     /// Shell command to execute. Required.
@@ -740,7 +841,7 @@ pub struct Shell {
 }
 
 /// Screenshot capture action - saves the current screen to a file.
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Screencap {
     /// Output filename (without extension). Default: empty.
     #[serde(default)]
@@ -810,10 +911,10 @@ pub struct PipelineData {
     #[serde(default = "default_post_delay")]
     pub post_delay: i32,
     /// Wait for screen stability before action.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_wait_freezes: Option<WaitFreezes>,
     /// Wait for screen stability after action.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_wait_freezes: Option<WaitFreezes>,
     /// Action repeat count. Default: 1.
     #[serde(default = "default_repeat")]
@@ -822,7 +923,7 @@ pub struct PipelineData {
     #[serde(default)]
     pub repeat_delay: i32,
     /// Wait for stability between repeats.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat_wait_freezes: Option<WaitFreezes>,
     /// Maximum successful hits. Default: UINT_MAX.
     #[serde(default = "default_max_hit")]
@@ -879,6 +980,9 @@ fn default_count_one() -> i32 {
 fn default_ocr_threshold() -> f64 {
     0.3
 }
+fn default_ocr_engine() -> String {
+    "Default".to_string()
+}
 fn default_detect_threshold() -> Vec<f64> {
     vec![0.3]
 }
@@ -924,3 +1028,17 @@ fn default_screencap_quality() -> i32 {
 fn default_roi_zero() -> Target {
     Target::Rect((0, 0, 0, 0).into())
 }
+
+/// Implements `Default` from the serde field defaults so the two cannot diverge.
+macro_rules! default_from_serde {
+    ($($ty:ty),*) => {$(
+        impl Default for $ty {
+            fn default() -> Self {
+                serde_json::from_value(Value::Object(Default::default()))
+                    .expect("every field has a serde default")
+            }
+        }
+    )*};
+}
+
+default_from_serde!(DirectHit, OCR, Click, Screencap);
